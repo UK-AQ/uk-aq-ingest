@@ -1,10 +1,17 @@
 import postgres from "npm:postgres@3.4.7";
+import { performanceNow, recordDatabaseOperation } from "./performance_diagnostics.ts";
 
 export type CommunitiesCompactObservationRpcArgsV1 = {
   timeseries_ids: number[];
   observed_ats: string[];
   values: Array<number | null>;
   statuses?: Array<string | null>;
+};
+
+export type CommunitiesLastValuesRpcArgsV1 = {
+  timeseries_ids: number[];
+  last_values: number[];
+  last_value_ats: string[];
 };
 
 const DATABASE_URL_ENV = "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL";
@@ -122,14 +129,18 @@ function postgresArrayLiteral(
 export async function upsertCommunitiesObservationsViaDatabase(
   args: CommunitiesCompactObservationRpcArgsV1,
 ): Promise<number> {
+  const diagnosticStarted = performanceNow();
+  let queueMs = 0;
+  let failed = false;
   const previousOperation = communitiesDatabaseOperationQueue;
   let releaseOperation: () => void = () => undefined;
   communitiesDatabaseOperationQueue = new Promise<void>((resolve) => {
     releaseOperation = resolve;
   });
   await previousOperation;
+  queueMs = performanceNow() - diagnosticStarted;
 
-  let timeoutId: number | undefined;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
     const sql = getCommunitiesDatabaseClient();
     const query = sql.begin(async (transaction) => {
@@ -163,6 +174,7 @@ export async function upsertCommunitiesObservationsViaDatabase(
     }
     return requiredInteger(rows[0].observations_upserted);
   } catch (error) {
+    failed = true;
     await closeCommunitiesDatabaseClient();
     // Preserve postgres.js SQLSTATE/code fields for the existing observation
     // writer classifier. Cross-transport fallback is deliberately absent.
@@ -172,5 +184,165 @@ export async function upsertCommunitiesObservationsViaDatabase(
       clearTimeout(timeoutId);
     }
     releaseOperation();
+    recordDatabaseOperation("observations", diagnosticStarted, queueMs, failed);
   }
+}
+
+export async function updateCommunitiesLastValuesViaDatabase(
+  args: CommunitiesLastValuesRpcArgsV1,
+): Promise<number> {
+  const diagnosticStarted = performanceNow();
+  let queueMs = 0;
+  let failed = false;
+  const previousOperation = communitiesDatabaseOperationQueue;
+  let releaseOperation: () => void = () => undefined;
+  communitiesDatabaseOperationQueue = new Promise<void>((resolve) => {
+    releaseOperation = resolve;
+  });
+  await previousOperation;
+  queueMs = performanceNow() - diagnosticStarted;
+
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const sql = getCommunitiesDatabaseClient();
+    const query = sql.begin(async (transaction) => {
+      await transaction.unsafe(
+        `set local statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`,
+      );
+      return await transaction<Array<{ timeseries_updated: number }>>`
+        select timeseries_updated
+        from uk_aq_public.uk_aq_rpc_timeseries_last_values_compact_update_v1(
+          ${postgresArrayLiteral(args.timeseries_ids)}::integer[],
+          ${postgresArrayLiteral(args.last_values)}::double precision[],
+          ${postgresArrayLiteral(args.last_value_ats)}::timestamptz[]
+        )
+      `;
+    });
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timeoutId = setTimeout(
+        () => reject(new Error(
+          "Communities latest-value database request timed out; commit outcome is uncertain.",
+        )),
+        QUERY_TIMEOUT_MS,
+      );
+    });
+    const rows = await Promise.race([query, timeout]);
+    const rawCount: unknown = rows[0]?.timeseries_updated;
+    const count = Number(rawCount);
+    if (
+      rows.length !== 1 || rawCount === null || rawCount === undefined ||
+      (typeof rawCount === "string" && !rawCount.trim()) ||
+      !Number.isInteger(count) || count < 0
+    ) {
+      throw new Error(
+        "Communities latest-value database write returned an unexpected row count.",
+      );
+    }
+    return count;
+  } catch (error) {
+    failed = true;
+    await closeCommunitiesDatabaseClient();
+    // Preserve postgres.js SQLSTATE/code; an uncertain commit is never retried
+    // through PostgREST.
+    throw error;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+    releaseOperation();
+    recordDatabaseOperation("latest_values", diagnosticStarted, queueMs, failed);
+  }
+}
+
+type CheckpointOperation = "station" | "timeseries";
+
+async function upsertCommunitiesCheckpointViaDatabase(
+  operation: CheckpointOperation,
+  payload: Record<string, unknown> | Record<string, unknown>[],
+  expectedCount: number,
+): Promise<number> {
+  const diagnosticStarted = performanceNow();
+  let queueMs = 0;
+  let failed = false;
+  // Share the observation client's queue, but commit each checkpoint invocation
+  // in its own transaction. A later failed write cannot undo an earlier one.
+  const previousOperation = communitiesDatabaseOperationQueue;
+  let releaseOperation: () => void = () => undefined;
+  communitiesDatabaseOperationQueue = new Promise<void>((resolve) => {
+    releaseOperation = resolve;
+  });
+  await previousOperation;
+  queueMs = performanceNow() - diagnosticStarted;
+
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const sql = getCommunitiesDatabaseClient();
+    const query = sql.begin(async (transaction) => {
+      await transaction.unsafe(
+        `set local statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`,
+      );
+      const jsonPayload = payload as Parameters<typeof transaction.json>[0];
+      if (operation === "station") {
+        return await transaction<Array<{ checkpoint_rows_upserted: number }>>`
+          select uk_aq_public.uk_aq_rpc_blondon_communities_station_checkpoint_upsert_v1(
+            ${transaction.json(jsonPayload)}::jsonb
+          ) as checkpoint_rows_upserted
+        `;
+      }
+      return await transaction<Array<{ checkpoint_rows_upserted: number }>>`
+        select uk_aq_public.uk_aq_rpc_blondon_communities_timeseries_checkpoint_upsert_v1(
+          ${transaction.json(jsonPayload)}::jsonb
+        ) as checkpoint_rows_upserted
+      `;
+    });
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timeoutId = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Communities ${operation} checkpoint database request timed out; commit outcome is uncertain.`,
+            ),
+          ),
+        QUERY_TIMEOUT_MS,
+      );
+    });
+    const rows = await Promise.race([query, timeout]);
+    const count = Number(rows[0]?.checkpoint_rows_upserted);
+    if (
+      rows.length !== 1 || !Number.isInteger(count) || count !== expectedCount
+    ) {
+      throw new Error(
+        `Communities ${operation} checkpoint database write returned an unexpected row count.`,
+      );
+    }
+    return count;
+  } catch (error) {
+    failed = true;
+    await closeCommunitiesDatabaseClient();
+    // Retain the original postgres.js SQLSTATE/code and never retry through
+    // PostgREST, including when the commit outcome is uncertain.
+    throw error;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+    releaseOperation();
+    recordDatabaseOperation(operation === "station" ? "station_checkpoints" : "species_checkpoints", diagnosticStarted, queueMs, failed);
+  }
+}
+
+export async function upsertCommunitiesStationCheckpointsViaDatabase(
+  rows: Record<string, unknown>[],
+): Promise<number> {
+  return await upsertCommunitiesCheckpointViaDatabase(
+    "station",
+    rows,
+    rows.length,
+  );
+}
+
+export async function upsertCommunitiesSpeciesCheckpointViaDatabase(
+  row: Record<string, unknown>,
+): Promise<void> {
+  await upsertCommunitiesCheckpointViaDatabase("timeseries", row, 1);
 }
