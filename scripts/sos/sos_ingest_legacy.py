@@ -49,15 +49,23 @@ if PROJECT_ROOT.name == "scripts":
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scripts.uk_aq_retention import load_retention, bounded_start, eligible_observation, assert_eligible_rows
 from scripts.ingest_helpers import station_coords, station_in_bbox, station_in_bbox_or_missing_coords
 from scripts.sos.sos_failure_classification import (
+    PLACEHOLDER_STATION_REFS,
+    RETRY_HTTP_STATUSES,
     SOS_UPSTREAM_UNAVAILABLE_EXIT_CODE,
     SOS_UPSTREAM_UNAVAILABLE_HTTP_STATUSES,
     SosUpstreamUnavailableError,
+    daily_reference_get,
+    daily_reference_list,
+    daily_source_failure,
     invalid_json_unavailability_reason,
     raise_for_retry_exhausted_status,
     raise_for_retry_exhausted_transport,
     response_diagnostics,
+    validate_daily_services,
+    validate_daily_stations,
 )
 from scripts.uk_aq_supabase import SupabaseSchemas, create_supabase_client
 from scripts.uk_aq_phenomena_rpc import upsert_phenomena_via_rpc
@@ -117,6 +125,8 @@ class ConnectorContext:
     service_ref: str
     label: str
     service_url: str
+    service_payload: Optional[Dict[str, Any]] = None
+    defer_source_write: bool = False
 
 
 @dataclass(frozen=True)
@@ -673,6 +683,7 @@ class UkAirClient:
         raw_recorder: Optional[RawPayloadRecorder] = None,
         *,
         allow_invalid_response_isolation: bool = False,
+        daily_reference_isolation: bool = False,
     ):
         self.base_url = base_url
         self.timeout = timeout
@@ -680,18 +691,53 @@ class UkAirClient:
         self.session = requests.Session()
         self.raw_recorder = raw_recorder
         self._invalid_response_isolation_allowed = allow_invalid_response_isolation
+        self._daily_reference_isolation = daily_reference_isolation
+        self._reference_writes_started = False
 
     def begin_reference_writes(self) -> None:
-        """Permanently close the new isolation path before any write is attempted."""
+        """Close legacy invalid-response isolation before reference writes."""
         self._invalid_response_isolation_allowed = False
+        self._reference_writes_started = True
 
     def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self._daily_reference_isolation and self._reference_writes_started:
+            raise RuntimeError("SOS source acquisition attempted after reference writes began")
         url = f"{self.base_url}/{path.lstrip('/')}"
         request_label = self._request_label(path, params)
         for attempt in range(1, self.retries + 1):
             try:
-                resp = self.session.get(url, params=params, timeout=self.timeout)
+                if self._daily_reference_isolation:
+                    resp = daily_reference_get(
+                        self.session, url, base_url=self.base_url,
+                        params=params, timeout=self.timeout,
+                    )
+                else:
+                    resp = self.session.get(url, params=params, timeout=self.timeout)
+            except SosUpstreamUnavailableError as exc:
+                LOG.warning("SOS reference acquisition failed: %s; classification=%s", request_label, exc.failure_class)
+                raise
             except requests.RequestException as exc:
+                if self._daily_reference_isolation:
+                    if isinstance(exc, (
+                        requests.exceptions.SSLError, requests.exceptions.ProxyError,
+                        requests.exceptions.InvalidURL, requests.exceptions.InvalidSchema,
+                        requests.exceptions.MissingSchema, requests.exceptions.InvalidHeader,
+                    )):
+                        raise RuntimeError("UK-AIR SOS TLS/proxy request failure") from None
+                    if not isinstance(exc, (
+                        requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError,
+                        requests.exceptions.ContentDecodingError,
+                    )):
+                        raise RuntimeError("Unexpected SOS request failure") from None
+                    if attempt < self.retries:
+                        self._retry_failed(attempt, f"{type(exc).__name__} {request_label}; source transport unavailable")
+                        continue
+                    self._retry_failed(attempt, f"{type(exc).__name__} {request_label}; source transport unavailable")
+                    raise SosUpstreamUnavailableError(
+                        "upstream_timeout" if isinstance(exc, requests.Timeout) else "upstream_connection",
+                        attempt,
+                    ) from None
                 temporary = isinstance(exc, (requests.ConnectionError, requests.Timeout))
                 failure = (
                     f"{type(exc).__name__} {request_label}; HTTP=unavailable; "
@@ -699,14 +745,27 @@ class UkAirClient:
                 )
                 if self._retry_failed(attempt, failure):
                     continue
-                raise_for_retry_exhausted_transport(exc, request_label)
+                raise_for_retry_exhausted_transport(exc, request_label, self.retries)
 
             response_label = f"{request_label}; {response_diagnostics(resp)}"
+            if self._daily_reference_isolation and resp.status_code == 400 and path.rstrip("/").endswith("stations"):
+                raise requests.HTTPError(response_label, response=resp)
+            if self._daily_reference_isolation and resp.status_code != 200:
+                retryable = resp.status_code in RETRY_HTTP_STATUSES
+                if retryable and attempt < self.retries:
+                    self._retry_failed(attempt, f"{response_label}; source response unavailable")
+                    continue
+                LOG.warning("SOS reference acquisition failed: %s; attempt=%s", response_label, attempt)
+                raise SosUpstreamUnavailableError(
+                    f"http_{resp.status_code}", attempt, retryable=False
+                )
             if resp.status_code in SOS_UPSTREAM_UNAVAILABLE_HTTP_STATUSES:
                 failure = f"{response_label}; temporary_upstream=true"
                 if self._retry_failed(attempt, failure):
                     continue
-                raise_for_retry_exhausted_status(resp.status_code, response_label)
+                raise_for_retry_exhausted_status(
+                    resp.status_code, response_label, self.retries
+                )
 
             try:
                 resp.raise_for_status()
@@ -734,6 +793,19 @@ class UkAirClient:
             try:
                 data = resp.json()
             except requests.exceptions.JSONDecodeError:
+                if self._daily_reference_isolation:
+                    failure_class = invalid_json_unavailability_reason(
+                        resp, base_url=self.base_url, request_url=url
+                    ) or "source_payload_invalid"
+                    if attempt < self.retries:
+                        self._retry_failed(attempt, f"{response_label}; source payload invalid")
+                        continue
+                    reason = "empty_body" if not resp.content.strip() else "invalid_json"
+                    self._retry_failed(
+                        attempt, f"{response_label}; classification={failure_class}; "
+                        f"reason={reason}; bytes={len(resp.content)}; redirects={len(resp.history)}",
+                    )
+                    raise SosUpstreamUnavailableError(failure_class, attempt) from None
                 reason = invalid_json_unavailability_reason(
                     resp, base_url=self.base_url, request_url=url
                 )
@@ -804,7 +876,10 @@ class UkAirClient:
 
     def services(self) -> List[Dict[str, Any]]:
         data = self.get("/services")
-        return _extract_list(data, ("services", "data"))
+        services = _extract_list(data, ("services", "data"))
+        if self._daily_reference_isolation:
+            return validate_daily_services(daily_reference_list(data, "services"), self.base_url)
+        return services
 
     def stations(
         self,
@@ -851,7 +926,10 @@ class UkAirClient:
             try:
                 data = self.get("/stations", params=params or None)
                 LOG.info("Station query succeeded with params: %s", params or {})
-                return _extract_list(data, ("stations", "data"))
+                stations = _extract_list(data, ("stations", "data"))
+                if self._daily_reference_isolation:
+                    stations = validate_daily_stations(daily_reference_list(data, "stations"))
+                return stations
             except requests.HTTPError as exc:
                 if exc.response is not None and exc.response.status_code == 400:
                     if "bbox" in params:
@@ -859,6 +937,8 @@ class UkAirClient:
                     LOG.info("Station query failed (400) with params %s; trying fallback.", params)
                     continue
                 raise
+        if self._daily_reference_isolation:
+            raise SosUpstreamUnavailableError("source_response_invalid", 1, retryable=False)
         return []
 
     def timeseries(
@@ -871,7 +951,10 @@ class UkAirClient:
         if station_ids is None:
             LOG.info("Fetching timeseries without station filter")
             data = self.get("/timeseries", params={"service": service_ref, "expanded": "true"})
-            series.extend(_extract_list(data, ("timeseries", "data")))
+            page = _extract_list(data, ("timeseries", "data"))
+            if self._daily_reference_isolation:
+                page = daily_reference_list(data, "timeseries")
+            series.extend(page)
         else:
             if not station_ids:
                 return series
@@ -879,12 +962,20 @@ class UkAirClient:
             if size <= 0:
                 size = DEFAULT_TIMESERIES_STATION_BATCH_SIZE
             LOG.info("Fetching timeseries for %s stations in batches of %s", len(station_ids), size)
-            for chunk in _chunked(station_ids, size):
+            for batch, chunk in enumerate(_chunked(station_ids, size), 1):
                 params: Dict[str, Any] = {"service": service_ref, "expanded": "true"}
                 for station_id in chunk:
                     params.setdefault("station", []).append(station_id)
-                data = self.get("/timeseries", params=params)
-                series.extend(_extract_list(data, ("timeseries", "data")))
+                try:
+                    data = self.get("/timeseries", params=params)
+                    page = _extract_list(data, ("timeseries", "data"))
+                    if self._daily_reference_isolation:
+                        page = daily_reference_list(data, "timeseries", scoped=True, station_count=len(chunk))
+                except SosUpstreamUnavailableError:
+                    if self._daily_reference_isolation:
+                        LOG.warning("SOS timeseries discovery acquisition failed: batch=%s; stations=%s", batch, len(chunk))
+                    raise
+                series.extend(page)
         return _dedupe_by_id(series)
 
     def timeseries_data(
@@ -917,17 +1008,28 @@ class UkAirClient:
                 LOG.warning("Station not found: %s", station_id)
                 return None
             raise
+
+        def checked(item: Dict[str, Any]) -> Dict[str, Any]:
+            if self._daily_reference_isolation:
+                validate_daily_stations([item])
+                props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                if str(item.get("id") or props.get("id")) != str(station_id):
+                    raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+            return item
+
         if isinstance(data, dict):
             for key in ("station", "stations", "data"):
                 item = data.get(key)
                 if isinstance(item, dict):
-                    return item
+                    return checked(item)
                 if isinstance(item, list) and item:
-                    return item[0]
+                    if self._daily_reference_isolation:
+                        item = validate_daily_stations(item)[0]
+                    return checked(item)
         if isinstance(data, list) and data:
-            return data[0]
+            return checked(validate_daily_stations(data)[0] if self._daily_reference_isolation else data[0])
         if isinstance(data, dict) and data.get("id"):
-            return data
+            return checked(data)
         return None
 
 
@@ -962,7 +1064,9 @@ class SupabaseWriter:
         except (TypeError, ValueError):
             return None
 
-    def get_connector_settings(self, connector_id: int) -> Dict[str, Optional[object]]:
+    def get_connector_settings(
+        self, connector_id: int, *, strict: bool = False
+    ) -> Dict[str, Optional[object]]:
         try:
             resp = (
                 self.core.table("connectors")
@@ -971,6 +1075,8 @@ class SupabaseWriter:
                 .execute()
             )
         except Exception as exc:
+            if strict:
+                raise
             LOG.warning("Failed to read connectors settings: %s", exc)
             return {
                 "poll_timeseries_batch_size": None,
@@ -1152,7 +1258,7 @@ class SupabaseWriter:
         effective_bbox = bbox or UK_BBOX
         for station in stations:
             lon, lat = station_coords(station, bbox=effective_bbox)
-            props = station.get("properties", {})
+            props = station.get("properties") or {}
             station_ref = station.get("id") or props.get("id")
             if not station_ref:
                 continue
@@ -1316,6 +1422,8 @@ class SupabaseWriter:
         seen_timeseries_refs: Sequence[str],
         seen_at: datetime,
         end_after_missing_runs: int = UK_AIR_TIMESERIES_END_MISSING_RUNS,
+        *,
+        strict: bool = False,
     ) -> Dict[str, int]:
         seen_refs = {
             str(ref).strip()
@@ -1345,6 +1453,8 @@ class SupabaseWriter:
         try:
             existing_rows = self._fetch_timeseries_lifecycle_rows(connector_id, service_ref)
         except Exception as exc:
+            if strict:
+                raise RuntimeError("Timeseries lifecycle database read failed") from None
             LOG.warning(
                 "Timeseries lifecycle reconcile skipped (schema/query error): %s",
                 exc,
@@ -1580,6 +1690,8 @@ class SupabaseWriter:
                 series_id,
             )
         def write_chunk(chunk: Sequence[Dict[str, Any]]) -> None:
+            if getattr(self, "enforce_normal_retention", False):
+                assert_eligible_rows(chunk)
             self.core.table("observations").upsert(
                 list(chunk), on_conflict="connector_id,timeseries_id,observed_at"
             ).execute()
@@ -1611,16 +1723,15 @@ class SupabaseWriter:
             if isinstance(last_value_at, datetime)
             else _parse_timestamp(last_value_at)
         )
-        if parsed_last_value_at is None and last_value is None:
+        if parsed_last_value_at is None or last_value is None:
             return
-        payload: Dict[str, Any] = {}
-        if parsed_last_value_at is not None:
-            payload["last_value_at"] = parsed_last_value_at.isoformat()
-        if last_value is not None:
-            payload["last_value"] = last_value
-        if not payload:
+        if getattr(self, "enforce_normal_retention", False) and not eligible_observation(parsed_last_value_at):
             return
-        self.core.table("timeseries").update(payload).eq("id", series_id).execute()
+        self.client.schema("uk_aq_public").rpc("uk_aq_rpc_timeseries_last_values_compact_update_v1", {
+            "timeseries_ids": [series_id], "last_values": [last_value],
+            "last_value_ats": [parsed_last_value_at.isoformat()],
+        }).execute()
+
 
 
 class UkAirIngestor:
@@ -1656,6 +1767,8 @@ class UkAirIngestor:
         self,
         preferred_ref: Optional[str],
         preferred_label: Optional[str],
+        *,
+        defer_source_write: bool = False,
     ) -> ConnectorContext:
         services = self.client.services()
         if not services:
@@ -1683,8 +1796,12 @@ class UkAirIngestor:
                     break
         if not chosen:
             chosen = services[0]
-        connector_id = self.writer.upsert_connectors([chosen])
-        if connector_id is None:
+        connector_id = (
+            self.writer.get_connector_id()
+            if defer_source_write
+            else self.writer.upsert_connectors([chosen])
+        )
+        if connector_id is None and not defer_source_write:
             connector_id = self.writer.get_connector_id()
         if connector_id is None:
             raise RuntimeError("Failed to resolve connector id for sos.")
@@ -1699,6 +1816,8 @@ class UkAirIngestor:
             service_ref=service_ref,
             label=label,
             service_url=service_url,
+            service_payload=chosen,
+            defer_source_write=defer_source_write,
         )
 
     def discover_stations(
@@ -1723,7 +1842,7 @@ class UkAirIngestor:
                 if not stn_type or stn_type.lower() not in station_types:
                     continue
             stations.append(stn)
-        if not stations and raw_stations:
+        if not stations and raw_stations and not self.client._daily_reference_isolation:
             sample = raw_stations[0]
             props = sample.get("properties") if isinstance(sample.get("properties"), dict) else {}
             LOG.warning(
@@ -1737,9 +1856,26 @@ class UkAirIngestor:
             category = props.get("category") if isinstance(props.get("category"), dict) else None
             if category:
                 category_items.append(category)
-        # discover_service's connector lookup is read-only. This is the first
-        # reference-write attempt; keep later source failures fatal even if a
-        # write fails or has an ambiguous result.
+        if self.client._daily_reference_isolation:
+            stations = [
+                station for station in stations
+                if str(station.get("id") or (station.get("properties") or {}).get("id"))
+                not in PLACEHOLDER_STATION_REFS
+                and station_in_bbox_or_missing_coords(station, UK_BBOX)
+            ]
+            if not stations:
+                daily_source_failure("/stations", "no_eligible_catalogue_stations", catalogue=True)
+            # Keep timeseries discovery read-only until its own source plan is complete.
+            return stations
+        if connector.defer_source_write:
+            if not isinstance(connector.service_payload, dict):
+                raise RuntimeError("Daily SOS service payload was not retained for the write boundary")
+            resolved_id = self.writer.upsert_connectors([connector.service_payload])
+            if resolved_id is None or int(resolved_id) != connector.id:
+                raise RuntimeError("Daily SOS connector identity changed across source acquisition")
+        # The Daily mode has fetched both services and stations before this
+        # write boundary. Typed failures from later source stages still require
+        # the read-only retained-reference verifier before exit 75.
         self.client.begin_reference_writes()
         category_map = self.writer.upsert_reference_table(
             "categories",
@@ -1763,28 +1899,107 @@ class UkAirIngestor:
         pollutants: Optional[Sequence[str]],
         batch_size: Optional[int],
         sample_count: int,
+        catalogue_station_refs: Optional[Sequence[str]] = None,
+        catalogue_stations: Optional[Sequence[Dict[str, Any]]] = None,
+        catalogue_bbox: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
         series = self.client.timeseries(connector.service_ref, station_refs, batch_size=batch_size)
         LOG.info("Timeseries fetched: %s", len(series))
         resolver = EionetPollutantResolver()
-        for ts in series:
+        for index, ts in enumerate(series):
             _ensure_phenomenon(ts, resolver)
+            if self.client._daily_reference_isolation and (
+                ts.get("phenomenon") and not isinstance(ts["phenomenon"], dict)
+            ):
+                daily_source_failure("/timeseries", f"invalid_phenomenon_shape; index={index}")
         if sample_count > 0 and series:
             for sample in series[:sample_count]:
-                LOG.info("Timeseries sample: %s", _summarize_timeseries(sample))
+                LOG.info("SOS timeseries sample: %s", _summarize_timeseries(sample))
         pollutant_set = {p.lower() for p in pollutants} if pollutants else set()
         if pollutant_set:
-            filtered = [
-                ts
-                for ts in series
-                if _matches_pollutant(ts, pollutant_set)
-            ]
+            filtered = [ts for ts in series if _matches_pollutant(ts, pollutant_set)]
             LOG.info("Timeseries filtered: %s (pollutants=%s)", len(filtered), sorted(pollutant_set))
             if not filtered and series:
                 sample = _sample_phenomena(series, limit=5)
                 LOG.info("No timeseries matched pollutants; sample phenomena=%s", sample)
         else:
             filtered = series
+        if self.client._daily_reference_isolation and any(ts.get("label") is None for ts in filtered):
+            daily_source_failure("/timeseries", "missing_required_timeseries_label")
+        # Use the proven catalogue-based station identity scope. An individual
+        # timeseries can remain unlinked when the catalogue cannot resolve it.
+        trusted_station_refs = (
+            catalogue_station_refs if catalogue_station_refs is not None else station_refs
+        )
+        station_refs_to_map = list(dict.fromkeys(
+            str(ref) for ref in (trusted_station_refs or [])
+            if ref is not None and str(ref).strip()
+        ))
+        station_id_map = self.writer.get_station_id_map(
+            connector.id, connector.service_ref, station_refs_to_map
+        )
+        required_station_refs = trusted_station_refs or []
+        missing_refs: List[str] = [
+            str(ref) for ref in required_station_refs
+            if str(ref) not in station_id_map and str(ref) not in PLACEHOLDER_STATION_REFS
+        ]
+        if missing_refs and self.client._daily_reference_isolation:
+            failure = SosUpstreamUnavailableError(
+                "source_catalogue_incomplete", 1, retryable=False
+            )
+            failure.deferred_station_refs = missing_refs[:20]
+            failure.deferred_station_count = len(missing_refs)
+            failure.deferred_timeseries_refs = [
+                str(ts.get("id"))
+                for ts in filtered
+                if _extract_station_ref(ts) in missing_refs and ts.get("id") is not None
+            ][:20]
+            failure.deferred_timeseries_count = sum(
+                1 for ts in filtered if _extract_station_ref(ts) in missing_refs
+            )
+            raise failure
+
+        if self.client._daily_reference_isolation:
+            # Preserve the established nullable station relationship, while
+            # refusing changes to already accepted station ownership.
+            timeseries_refs = [
+                str(ts.get("id")) for ts in filtered
+                if ts.get("id") is not None and str(ts.get("id")).strip()
+            ]
+            existing_station_ids = self.writer.get_timeseries_station_id_map(
+                connector.id, connector.service_ref, timeseries_refs
+            )
+            station_label_map, _ = self.writer.get_station_label_geometry_map(
+                connector.id,
+                connector.service_ref,
+                allowed_station_ids=set(station_id_map.values()),
+            )
+            for ts in filtered:
+                ts_ref = str(ts["id"])
+                resolved_station_id, _ = _resolve_timeseries_station_id(
+                    ts, station_id_map, station_label_map
+                )
+                _preserve_or_validate_timeseries_station_id(
+                    ts_ref, existing_station_ids.get(ts_ref), resolved_station_id
+                )
+
+        self.client.begin_reference_writes()
+        if self.client._daily_reference_isolation:
+            # Restore the archived discovery's station/category writes after
+            # the entire source plan and existing station ownership are known.
+            station_categories = []
+            for station in catalogue_stations or []:
+                props = station.get("properties") or {}
+                category = props.get("category")
+                if isinstance(category, dict):
+                    station_categories.append(category)
+            station_category_map = self.writer.upsert_reference_table(
+                "categories", "category_ref", station_categories, connector.id
+            )
+            self.writer.upsert_stations(
+                catalogue_stations or [], connector.id, connector.service_ref,
+                station_category_map, bbox=catalogue_bbox,
+            )
         phenomenon_map = self.writer.upsert_phenomena(
             (ts.get("phenomenon") or {} for ts in filtered),
             connector.id,
@@ -1816,26 +2031,10 @@ class UkAirIngestor:
             (ts.get("category") or {} for ts in filtered),
             connector.id,
         )
-        station_refs_to_map: List[str] = []
-        if station_refs is not None:
-            station_refs_to_map = [
-                str(station_ref) for station_ref in station_refs if station_ref is not None
-            ]
-        else:
-            for ts in filtered:
-                station_value = _extract_station_ref(ts)
-                if station_value is None:
-                    station_value = _extract_station_ref_from_label(ts.get("label"))
-                if station_value is not None:
-                    station_refs_to_map.append(str(station_value))
-        station_refs_to_map = list(dict.fromkeys(station_refs_to_map))
-        station_id_map = self.writer.get_station_id_map(
-            connector.id, connector.service_ref, station_refs_to_map
-        )
         missing_refs: List[str] = [
             ref for ref in station_refs_to_map if ref not in station_id_map
         ]
-        if missing_refs:
+        if missing_refs and not self.client._daily_reference_isolation:
             LOG.warning(
                 "Timeseries references %s station(s) not in DB; fetching stations without filters.",
                 len(missing_refs),
@@ -2003,6 +2202,7 @@ class UkAirIngestor:
                 [str(ts.get("id")) for ts in series if ts.get("id") is not None],
                 seen_at=utcnow(),
                 end_after_missing_runs=UK_AIR_TIMESERIES_END_MISSING_RUNS,
+                strict=self.client._daily_reference_isolation,
             )
             LOG.info(
                 "Timeseries lifecycle reconcile complete "
@@ -2086,9 +2286,13 @@ class UkAirIngestor:
         hours: int = 6,
         connector_id: Optional[int] = None,
     ) -> int:
+        load_retention(SOS_CONNECTOR_CODE)
+        self.writer.enforce_normal_retention = True
         errors = 0
-        window_start = utcnow() - timedelta(hours=hours)
+        window_start = bounded_start(utcnow() - timedelta(hours=hours))
         window_end = utcnow()
+        if window_start >= window_end:
+            return 0
         timespan = f"{window_start.isoformat()}/{window_end.isoformat()}"
         eligible = [ts for ts in series if ts.get("id") is not None and ts.get("_db_id") is not None]
         total = len(eligible)
@@ -2098,8 +2302,8 @@ class UkAirIngestor:
             ts_db_id = ts.get("_db_id")
             try:
                 LOG.debug("Refreshing recent window for %s (%sh)", ts_ref, hours)
-                data = self.client.timeseries_data(str(ts_ref), timespan)
-                points = _parse_datapoints(data.get("values", []))
+                data = self.client.timeseries_data(str(ts_ref), f"{bounded_start(window_start).isoformat()}/{window_end.isoformat()}")
+                points = [p for p in _parse_datapoints(data.get("values", [])) if eligible_observation(p.get("observed_at"))]
                 self.writer.upsert_observations(
                     ts_db_id, points, connector_id=connector_id
                 )
@@ -2107,12 +2311,7 @@ class UkAirIngestor:
                     last_val = points[-1]["value"]
                     last_at = points[-1]["observed_at"]
                 else:
-                    last_val = data.get("lastValue")
-                    last_at = _parse_timestamp(
-                        data.get("lastValueTimestamp")
-                        if data.get("lastValueTimestamp") is not None
-                        else data.get("lastValue")
-                    )
+                    continue
                 self.writer.update_last_value(ts_db_id, last_at, _safe_number(last_val))
             except Exception as exc:
                 errors += 1
@@ -2261,7 +2460,7 @@ def _parse_timestamp(raw: Any) -> Optional[datetime]:
             return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
         if isinstance(raw, str):
             return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError, OSError):
         return None
     return None
 
@@ -2887,6 +3086,9 @@ def _coerce_json_value(value: Any) -> Optional[str]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Ingest UK-AIR SOS data into Supabase.")
     parser.add_argument("--discover", action="store_true", help="Discover services, stations, timeseries.")
+    parser.add_argument(
+        "--daily-stations-isolate-source-failure", action="store_true", help=argparse.SUPPRESS
+    )
     parser.add_argument("--backfill-2025", action="store_true", help="Backfill 2025 data.")
     parser.add_argument("--backfill-year", type=int, help="Backfill a specific year (overrides --backfill-2025).")
     parser.add_argument("--refresh-recent", action="store_true", help="Refresh last N hours.")
@@ -2947,11 +3149,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.daily_stations_isolate_source_failure and (
+        not args.discover or args.backfill_year or args.backfill_2025 or args.refresh_recent or args.raw_dropbox
+    ):
+        raise RuntimeError("Daily SOS isolation requires reference-only discovery")
     _configure_logging(args.log_level, DEFAULT_FILE_LOG_LEVEL)
     raw_session = _prepare_raw_dropbox_session(args)
     client = UkAirClient(
         raw_recorder=raw_session.recorder if raw_session else None,
         allow_invalid_response_isolation=args.discover,
+        daily_reference_isolation=args.daily_stations_isolate_source_failure,
     )
     writer = SupabaseWriter()
     error_logger = ErrorLogger(writer.client)
@@ -2973,8 +3180,13 @@ def main() -> None:
             if pollutants and len(pollutants) == 1 and pollutants[0].lower() in {"all", "*"}:
                 pollutants = None
 
-        connector = ingestor.discover_service(args.service_ref, args.service_label)
-        settings = writer.get_connector_settings(connector.id)
+        connector = ingestor.discover_service(
+            args.service_ref, args.service_label,
+            defer_source_write=args.daily_stations_isolate_source_failure,
+        )
+        settings = writer.get_connector_settings(
+            connector.id, strict=args.daily_stations_isolate_source_failure
+        )
         batch_size = settings.get("poll_timeseries_batch_size")
         bbox_supported = settings.get("stations_bbox_supported")
         station_filter_supported = settings.get("timeseries_station_filter_supported")
@@ -3041,6 +3253,9 @@ def main() -> None:
             pollutants,
             batch_size,
             args.sample_timeseries,
+            catalogue_station_refs=station_refs,
+            catalogue_stations=stations,
+            catalogue_bbox=bbox,
         )
 
         backfill_year = args.backfill_year or (2025 if args.backfill_2025 else None)
@@ -3055,8 +3270,12 @@ def main() -> None:
             errors += ingestor.refresh_recent(series, hours=args.hours, connector_id=connector.id)
         if not any([args.discover, backfill_year, args.refresh_recent]):
             LOG.debug("No action flags set; use --discover, --backfill-year, or --refresh-recent.")
+    except SosUpstreamUnavailableError:
+        raise
     except Exception as exc:
         errors += 1
+        if args.daily_stations_isolate_source_failure:
+            raise
         LOG.warning("Unhandled ingest error: %s", exc)
         error_logger.log_error(
             source="ingest",
@@ -3083,4 +3302,16 @@ if __name__ == "__main__":
         main()
     except SosUpstreamUnavailableError as exc:
         LOG.error("%s", exc)
-        raise SystemExit(SOS_UPSTREAM_UNAVAILABLE_EXIT_CODE) from exc
+        from scripts.stations_daily.sos_reference_isolation import retained_source_failure_exit
+
+        code = (
+            retained_source_failure_exit(exc)
+            if "--daily-stations-isolate-source-failure" in sys.argv
+            else SOS_UPSTREAM_UNAVAILABLE_EXIT_CODE
+        )
+        raise SystemExit(code) from None
+    except Exception as exc:
+        if "--daily-stations-isolate-source-failure" not in sys.argv:
+            raise
+        LOG.error("Fatal SOS reference failure (%s); isolation denied.", type(exc).__name__)
+        raise SystemExit(2) from None
