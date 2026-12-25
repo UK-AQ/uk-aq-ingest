@@ -22,6 +22,14 @@ It keeps behavior aligned with the Edge function path:
 5. Worker parses response and writes run telemetry into main DB.
 6. Worker exits non-zero if ingest failed.
 
+When `UK_AQ_SERVICE_EGRESS_METRICS_ENABLED=true`, the wrapper and ingest child
+aggregate their explicit PostgREST response measurements under
+`ingest.blondon_communities` and flush best-effort batches to the service-metrics
+RPC. Main traffic is labelled `ingestdb`; direct Observs traffic is labelled
+`obs_aqidb`. Explicit requests bypass the older per-request egress persistence,
+and the batch RPC bypasses both collectors, so traffic is not double-counted or
+recursively measured.
+
 If no station refs are due, the run is recorded as `skipped` (`no_station_refs`)
 and no local ingest call is made.
 
@@ -30,8 +38,7 @@ Dropbox behavior in Cloud Run:
 - Raw uploads are gated by `BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL` (or `UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL`) matching `SUPABASE_URL`.
 - Wrapper-inserted direct failure `error_logs` rows are mirrored into `/error_log/YYYY-MM-DD/` and patch `error_logs.dropbox_path` when Dropbox error logging is enabled.
 - File prefixes are `uk_aq_log_cloud_run_*` and `uk_aq_raw_cloud_run_*`.
-- Runtime budget in `ingest_breathelondon` is disabled by default in Cloud Run (`BLONDON_COMMUNITIES_DROPBOX_UPLOAD_SOURCE=cloud_run`).
-  - Set `BLONDON_COMMUNITIES_ENFORCE_RUNTIME_BUDGET=true` to re-enable the edge-style cutoff.
+- Runtime budgeting is mandatory. `BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS` is capped at 600 seconds; acquisition stops with 45 seconds reserved internally, and deployment requires another 180 seconds before the outer service timeout.
 - The Cloud Run wrapper still enforces a hard child-process timeout at 14 minutes, one minute before the default 15-minute Cloud Run service timeout. On timeout it terminates the child process, returns HTTP 504 with `timed_out=true`, and clears the in-process run lock so the next scheduled request is not blocked indefinitely.
 
 ## Build and push
@@ -84,13 +91,25 @@ gcloud run deploy uk-aq-blondon-communities-ingest \
 - `BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL` or `UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL` (raw upload gate only)
 - `SB_UK_AQ_CRON_SECRET`
 - `BLONDON_COMMUNITIES_REQUEST_PAYLOAD` (JSON object overrides; dynamic connector-derived station/window/batch still apply)
-- `BLONDON_COMMUNITIES_ENFORCE_RUNTIME_BUDGET` (optional; defaults to `false` in Cloud Run)
+- `INGESTDB_RETENTION_DAYS` (required integer >= 2, matching the effective Prune setting)
+- `BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS` (existing cooperative budget, capped at 600 seconds)
 - `BLONDON_COMMUNITIES_IN_FLIGHT_TIMEOUT_MINUTES` (default `14`)
 - `BLONDON_COMMUNITIES_CLAIM_TIMEOUT_MINUTES` (default `14`)
 - `BLONDON_COMMUNITIES_LOCAL_PORT` (default `8000`; local ingest server port, separate from Cloud Run `PORT`)
 - `BLONDON_COMMUNITIES_CONNECTOR_CODE` (default `blondon_communities`)
 - `BLONDON_COMMUNITIES_SERVICE_REF` (default `breathelondon`; shared Breathe London service family)
 - `BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH` (default `/app/runtime/ingest_blondon_communities/index.ts`)
+- `UK_AQ_SERVICE_EGRESS_METRICS_ENABLED` (default `false`)
+- `UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL` (defaults to
+  `OBS_AQIDB_SUPABASE_URL` in the TEST deployment workflow)
+- `UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA` (default `uk_aq_public`)
+- `UK_AQ_SERVICE_EGRESS_METRICS_RPC` (default
+  `uk_aq_rpc_service_egress_metrics_batch_upsert`)
+- `UK_AQ_ENV_NAME` (default `TEST` in this TEST repository)
+- `UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY` (required when metrics are
+  enabled; the workflow binds the existing OBS/AQI secret)
 
 Any supplied connector code other than `blondon_communities` is rejected. In
 particular, the old connector code `breathelondon` is not accepted as an alias.
+
+See [bounded-ingestion handover](../../BOUNDED_INGESTION_HANDOVER.md) for per-species windows, manual retained recovery, SQL prerequisites and TEST acceptance.

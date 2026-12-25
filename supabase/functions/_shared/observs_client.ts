@@ -394,6 +394,7 @@ type PubsubPublishResponse = {
 
 async function publishObservsRowsToPubsub(
   preparedRows: ObservsObservationRow[],
+  getAccessToken?: () => Promise<string>,
 ): Promise<number> {
   if (!preparedRows.length) {
     return 0;
@@ -405,7 +406,36 @@ async function publishObservsRowsToPubsub(
     );
   }
 
-  const token = await fetchGoogleAccessToken();
+  const brokerUrl = Deno.env.get("UK_AQ_OBSERVS_PUBLISH_BROKER_URL");
+  const brokerSecret = Deno.env.get("UK_AQ_OBSERVS_PUBLISH_BROKER_SECRET");
+  if (!getAccessToken && (brokerUrl || brokerSecret)) {
+    if (!brokerUrl || !brokerSecret) {
+      throw new Error("Observs publication broker configuration is incomplete.");
+    }
+    let published = 0;
+    for (const chunk of chunkRows(preparedRows, Math.min(OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE, 500))) {
+      const response = await fetch(brokerUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-uk-aq-broker-secret": brokerSecret,
+        },
+        body: JSON.stringify({ rows: chunk }),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        throw new Error(`Observs publication broker failed (HTTP ${response.status}).`);
+      }
+      const result = await response.json();
+      if (!Number.isSafeInteger(result?.published) || result.published !== chunk.length) {
+        throw new Error("Observs publication broker returned an invalid count.");
+      }
+      published += result.published;
+    }
+    return published;
+  }
+
+  const token = await (getAccessToken ?? fetchGoogleAccessToken)();
   let published = 0;
 
   for (
@@ -432,6 +462,10 @@ async function publishObservsRowsToPubsub(
       },
     );
 
+    if (getAccessToken && !response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Observs Pub/Sub publish failed (HTTP ${response.status}).`);
+    }
     const payload = await response.json().catch(() => null) as
       | PubsubPublishResponse
       | null;
@@ -442,6 +476,9 @@ async function publishObservsRowsToPubsub(
       throw new Error(`Observs Pub/Sub publish failed: ${message}`);
     }
     const messageIds = payload?.messageIds;
+    if (getAccessToken && (!Array.isArray(messageIds) || messageIds.length !== chunk.length)) {
+      throw new Error("Observs Pub/Sub returned an unexpected message count.");
+    }
     published += Array.isArray(messageIds) ? messageIds.length : chunk.length;
   }
 
@@ -654,6 +691,7 @@ export async function writeObservsWithOutbox(
   mainRpc: MainRpcCaller,
   observsRows: ObservsObservationRow[],
   onWarning?: (message: string) => void,
+  getGoogleAccessToken?: () => Promise<string>,
 ): Promise<ObservsWriteStats> {
   const preparedRows = prepareObservsRows(observsRows);
   if (!preparedRows.length) {
@@ -675,7 +713,7 @@ export async function writeObservsWithOutbox(
         "OBSERVS_WRITE_MODE=pubsub_only but Pub/Sub is not configured.",
       );
     }
-    const enqueued = await publishObservsRowsToPubsub(preparedRows);
+    const enqueued = await publishObservsRowsToPubsub(preparedRows, getGoogleAccessToken);
     return {
       written: 0,
       receipts_upserted: 0,

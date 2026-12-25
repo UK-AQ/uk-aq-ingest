@@ -6,12 +6,25 @@ import {
   serviceEgressBypassHeaders,
 } from "../../supabase/functions/_shared/service_egress_metrics.ts";
 
+import { legacyCommunitiesOwner } from "../../supabase/functions/ingest_breathelondon/ownership.ts";
+import {
+  resolveCommunitiesDatabaseTransactionMode,
+  resolveCommunitiesExpectedDatabaseRole,
+} from "../../supabase/functions/_shared/blondon_communities_db_config.ts";
+
 configureServiceEgressMetrics("ingest.blondon_communities");
 
 const PORT = Number(Deno.env.get("PORT") || "8080");
+const LOCAL_INGEST_PORT = Number(Deno.env.get("BLONDON_COMMUNITIES_LOCAL_PORT") || "8000");
+if (
+  !Number.isInteger(LOCAL_INGEST_PORT) || LOCAL_INGEST_PORT < 1 ||
+  LOCAL_INGEST_PORT > 65535 || LOCAL_INGEST_PORT === PORT
+) {
+  throw new Error("BLONDON_COMMUNITIES_LOCAL_PORT must be a valid TCP port different from PORT.");
+}
 const RUN_JOB_SCRIPT =
   "/app/workers/uk_aq_blondon_communities_cloud_run/run_job.ts";
-const INGEST_SCRIPT_PATH = "/app/runtime/ingest_blondon_communities/index.ts";
+const INGEST_SCRIPT_PATH = "/app/runtime/ingest_blondon_communities/cloud_run_ingest.ts";
 const ALLOWED_TRIGGER_MODES = new Set(["safety", "task", "manual"]);
 const CHILD_TIMEOUT_MS = 14 * 60 * 1000;
 const CHILD_SHUTDOWN_GRACE_MS = 10 * 1000;
@@ -25,6 +38,41 @@ const SUPABASE_PRIVILEGED_KEY = (Deno.env.get("SB_SECRET_KEY") || "").trim();
 const UK_AQ_CORE_SCHEMA = (Deno.env.get("UK_AQ_CORE_SCHEMA") || "uk_aq_core")
   .trim();
 const UK_AQ_EDGE_UPSTREAM_SECRET = (Deno.env.get("UK_AQ_EDGE_UPSTREAM_SECRET") || "").trim();
+const JOB_ENV_KEYS = [
+  "SUPABASE_URL", "SB_SECRET_KEY", "UK_AQ_CORE_SCHEMA", "UK_AQ_RAW_SCHEMA",
+  "BLONDON_COMMUNITIES_CONNECTOR_CODE", "BLONDON_COMMUNITIES_SERVICE_REF",
+  "BLONDON_COMMUNITIES_DEFAULT_INTERVAL_MINUTES", "BLONDON_COMMUNITIES_IN_FLIGHT_TIMEOUT_MINUTES",
+  "BLONDON_COMMUNITIES_CLAIM_TIMEOUT_MINUTES", "BLONDON_COMMUNITIES_DEFAULT_WINDOW_HOURS",
+  "BLONDON_COMMUNITIES_DEFAULT_BATCH_LIMIT", "BLONDON_COMMUNITIES_STALE_LIMIT",
+  "BLONDON_COMMUNITIES_REQUEST_PAYLOAD", "BLONDON_COMMUNITIES_LOCAL_PORT",
+  "BLONDON_COMMUNITIES_ERROR_DROPBOX_ALLOWED_SUPABASE_URL",
+  "BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL",
+  "BLONDON_COMMUNITIES_ERROR_DROPBOX_FOLDER", "UK_AIR_ERROR_DROPBOX_ALLOWED_SUPABASE_URL",
+  "UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL", "UK_AIR_ERROR_DROPBOX_FOLDER",
+  "UK_AQ_DROPBOX_ROOT", "DROPBOX_APP_KEY", "DROPBOX_APP_SECRET",
+  "DROPBOX_REFRESH_TOKEN", "BLONDON_COMMUNITIES_API_KEY", "BLONDON_COMMUNITIES_BASE_URL",
+  "BLONDON_COMMUNITIES_SERVICE_LABEL", "BLONDON_COMMUNITIES_USER_AGENT",
+  "BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS", "BLONDON_COMMUNITIES_WRITE_PROFILE",
+  "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT", "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE",
+  "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE", "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL",
+  "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL",
+  "UK_AQ_INGESTDB_CA_BASE64",
+  "INGESTDB_RETENTION_DAYS", "OBSERVS_WRITE_MODE", "GCP_PROJECT_ID",
+  "GOOGLE_CLOUD_PROJECT", "GCP_OBSERVS_PUBSUB_TOPIC", "OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE",
+  "OBS_AQIDB_SUPABASE_URL", "OBS_AQIDB_SECRET_KEY", "OBS_AQIDB_RPC_SCHEMA",
+  "UK_AQ_SERVICE_EGRESS_METRICS_ENABLED", "UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL",
+  "UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY", "UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA",
+  "UK_AQ_SERVICE_EGRESS_METRICS_RPC", "UK_AQ_ENV_NAME", "UK_AQ_PUBLIC_SCHEMA",
+  "UK_AQ_EGRESS_LOG_SAMPLE_RATE", "UK_AQ_EGRESS_METRICS_DB_ENABLED",
+  "UK_AQ_EGRESS_METRICS_CLEANUP_SAMPLE_RATE", "UK_AQ_EGRESS_METRICS_CLEANUP_MIN_INTERVAL_MS",
+  "UK_AQ_EGRESS_METRICS_AGG_RETENTION_DAYS", "UK_AQ_EGRESS_METRICS_RAW_RETENTION_DAYS",
+  "UK_AQ_POSTGREST_EGRESS_CAPTURE_ENABLED", "UK_AQ_POSTGREST_EGRESS_CAPTURE_SAMPLE_RATE",
+  "UK_AQ_POSTGREST_EGRESS_CAPTURE_URLS",
+  "OBSERVS_UPSERT_RPC", "OBSERVS_UPSERT_CHUNK_SIZE", "OBSERVS_UPSERT_RPC_RETRIES",
+  "OBSERVS_UPSERT_RETRY_BASE_MS", "OBSERVS_UPSERT_TIMEOUT_SPLIT_MIN_ROWS",
+  "OBSERVS_UPSERT_TIMEOUT_SPLIT_MAX_DEPTH", "OBSERVS_BUFFER_FLUSH_ROWS",
+  "OBSERVS_OUTBOX_FLUSH_LIMIT",
+] as const;
 
 let inFlight = false;
 
@@ -293,25 +341,94 @@ async function recoverTimedOutConnectorState(
 async function runJob(
   triggerMode: string,
   currentTaskName: string | null,
+  evidenceId: string,
+  controllerInvocation: boolean,
 ): Promise<RunJobResult> {
   const childEnv: Record<string, string> = {
-    ...Deno.env.toObject(),
     BLONDON_COMMUNITIES_TRIGGER_MODE: triggerMode,
+    DENO_DIR: "/deno-dir",
   };
+  for (const key of JOB_ENV_KEYS) {
+    const value = Deno.env.get(key);
+    if (value !== undefined) childEnv[key] = value;
+  }
+  const transactionMode = resolveCommunitiesDatabaseTransactionMode(
+    childEnv.BLONDON_COMMUNITIES_DB_TRANSACTION_MODE,
+  );
+  const ingestDbCaBase64 = childEnv.UK_AQ_INGESTDB_CA_BASE64;
+  delete childEnv.UK_AQ_INGESTDB_CA_BASE64;
+  if (transactionMode === "optimised") {
+    if (!ingestDbCaBase64) {
+      throw new Error(
+        "Optimised Communities mode requires UK_AQ_INGESTDB_CA_BASE64.",
+      );
+    }
+    childEnv.UK_AQ_INGESTDB_CA_BASE64 = ingestDbCaBase64;
+  }
+  resolveCommunitiesExpectedDatabaseRole(
+    transactionMode,
+    childEnv.BLONDON_COMMUNITIES_DB_EXPECTED_ROLE,
+  );
+  const writeProfile = childEnv.BLONDON_COMMUNITIES_WRITE_PROFILE;
+  const readTransport = childEnv.BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT ??
+    "postgrest";
+  if (
+    writeProfile !== "postgrest" && writeProfile !== "observations" &&
+    writeProfile !== "observations_checkpoints" && writeProfile !== "all_database"
+  ) {
+    throw new Error(
+      "BLONDON_COMMUNITIES_WRITE_PROFILE must be explicitly set to a supported profile.",
+    );
+  }
+  if (readTransport !== "postgrest" && readTransport !== "database") {
+    throw new Error(
+      "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT must be exactly postgrest or database.",
+    );
+  }
+  if (transactionMode === "optimised" && writeProfile !== "all_database") {
+    throw new Error(
+      "Optimised Communities database mode requires BLONDON_COMMUNITIES_WRITE_PROFILE=all_database.",
+    );
+  }
+  const sharedDatabaseUrl = childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL;
+  const dedicatedDatabaseUrl = childEnv.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL;
+  delete childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL;
+  delete childEnv.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL;
+  const databaseUrlKey = transactionMode === "optimised"
+    ? "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL"
+    : "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL";
+  const databaseRequired = transactionMode === "optimised" ||
+    writeProfile !== "postgrest" || readTransport === "database";
+  const selectedDatabaseUrl = transactionMode === "optimised"
+    ? dedicatedDatabaseUrl
+    : sharedDatabaseUrl;
+  if (databaseRequired) {
+    if (!selectedDatabaseUrl) {
+      throw new Error(`Missing required environment variable: ${databaseUrlKey}`);
+    }
+    childEnv[databaseUrlKey] = selectedDatabaseUrl;
+  }
   if (currentTaskName) {
     childEnv.BLONDON_COMMUNITIES_CURRENT_TASK_NAME = currentTaskName;
   }
-  const child = new Deno.Command("deno", {
+  const denoExecutable = Deno.execPath();
+  const child = new Deno.Command(denoExecutable, {
     args: [
       "run",
+      "--cached-only",
+      "--no-config",
+      "--lock=/app/deno.lock",
+      "--no-prompt",
       "--allow-env",
       "--allow-net",
-      "--allow-read",
-      "--allow-write",
-      "--allow-run",
+      // The job starts with a cleared environment and cannot resolve a command name here.
+      `--allow-run=${denoExecutable}`,
       RUN_JOB_SCRIPT,
+      evidenceId,
+      String(controllerInvocation),
     ],
     env: childEnv,
+    clearEnv: true,
     stdout: "inherit",
     stderr: "inherit",
   }).spawn();
@@ -341,6 +458,8 @@ async function runJob(
       ts: new Date().toISOString(),
       service: "uk_aq_blondon_communities_cloud_run",
       message: "child_timeout",
+      run_evidence_id: evidenceId,
+      controller_invocation: controllerInvocation,
       timeout_seconds: Math.trunc(CHILD_TIMEOUT_MS / 1000),
       trigger_mode: triggerMode,
       current_task_name: currentTaskName,
@@ -387,6 +506,7 @@ serve(async (req: Request) => {
       JSON.stringify({
         ok: true,
         service: "uk_aq_blondon_communities_cloud_run",
+        ...(hasValidRunAuth(req) ? { in_flight: inFlight } : {}),
       }),
       {
         status: 200,
@@ -424,14 +544,29 @@ serve(async (req: Request) => {
     body = null;
   }
   const triggerMode = resolveTriggerMode(req, body);
+  const requestedEvidenceId = req.headers.get("x-uk-aq-run-evidence") || "";
+  const controllerInvocation = triggerMode === "manual" &&
+    /^[0-9a-f]{32}$/.test(requestedEvidenceId);
+  const evidenceId = controllerInvocation
+    ? requestedEvidenceId
+    : crypto.randomUUID().replaceAll("-", "");
   const currentTaskName =
     (req.headers.get("x-cloudtasks-taskname") || "").trim() || null;
 
-  await cleanupStaleIngestProcesses("pre_run");
-
+  if (inFlight) return Response.json({ ok: false, error: "run_in_flight" }, { status: 409 });
   inFlight = true;
   try {
-    const result = await runJob(triggerMode, currentTaskName);
+    if (!await legacyCommunitiesOwner(Deno.env.get("BLONDON_COMMUNITIES_OWNER_CONTROL_URL"),
+      UK_AQ_EDGE_UPSTREAM_SECRET)) {
+      return Response.json({ ok: false, error: "communities_owner_fenced" }, { status: 503 });
+    }
+    await cleanupStaleIngestProcesses("pre_run");
+    const result = await runJob(
+      triggerMode,
+      currentTaskName,
+      evidenceId,
+      controllerInvocation,
+    );
     if (result.timedOut) {
       await cleanupStaleIngestProcesses("post_timeout");
     }
@@ -454,6 +589,7 @@ serve(async (req: Request) => {
       JSON.stringify({
         ok: result.success,
         trigger_mode: triggerMode,
+        run_evidence_id: evidenceId,
         current_task_name: currentTaskName,
         code: result.code,
         signal: result.signal,
