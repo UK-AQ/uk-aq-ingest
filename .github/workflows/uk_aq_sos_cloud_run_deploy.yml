@@ -5,13 +5,16 @@ on:
     branches:
       - main
     paths:
+      - "supabase/functions/_shared/retention.mjs"
       - "workers/uk_aq_sos_cloud_run/**"
       - "supabase/functions/ingest_sos/**"
       - "supabase/functions/_shared/cache.ts"
       - "supabase/functions/_shared/fetch_egress_patch.ts"
       - "supabase/functions/_shared/egress_metrics.ts"
+      - "supabase/functions/_shared/service_egress_metrics.ts"
       - "supabase/functions/_shared/observs_client.ts"
       - "supabase/functions/_shared/ingestdb_observation_writer.mjs"
+      - "supabase/functions/_shared/ingest_retention.ts"
       - "scripts/gcp/**"
       - "scripts/cloudflare/uk_aq_reconcile_ingest_scheduler_url.sh"
       - ".github/workflows/uk_aq_sos_cloud_run_deploy.yml"
@@ -19,6 +22,7 @@ on:
 
 concurrency:
   group: uk-aq-ingest-cloud-run-shared-secret-deploy
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -42,6 +46,11 @@ jobs:
       SERVICE_MIN_INSTANCES: ${{ vars.GCP_SOS_SERVICE_MIN_INSTANCES || '0' }}
       SUPABASE_URL: ${{ vars.SUPABASE_URL }}
       OBS_AQIDB_SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL }}
+      UK_AQ_ENV_NAME: ${{ vars.UK_AQ_ENV_NAME }}
+      UK_AQ_SERVICE_EGRESS_METRICS_ENABLED: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_ENABLED || 'false' }}
+      UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL || vars.OBS_AQIDB_SUPABASE_URL || '' }}
+      UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA || 'uk_aq_public' }}
+      UK_AQ_SERVICE_EGRESS_METRICS_RPC: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_RPC || 'uk_aq_rpc_service_egress_metrics_batch_upsert' }}
       UK_AQ_CORE_SCHEMA: ${{ vars.UK_AQ_CORE_SCHEMA || 'uk_aq_core' }}
       UK_AQ_RAW_SCHEMA: ${{ vars.UK_AQ_RAW_SCHEMA || 'uk_aq_raw' }}
       OBS_AQIDB_RPC_SCHEMA: ${{ vars.OBS_AQIDB_RPC_SCHEMA || 'uk_aq_public' }}
@@ -58,6 +67,13 @@ jobs:
       SOS_DEFAULT_TIMESERIES_LIMIT: ${{ vars.SOS_DEFAULT_TIMESERIES_LIMIT || '100' }}
       SOS_STATION_BATCH_LIMIT: ${{ vars.SOS_STATION_BATCH_LIMIT || '1000' }}
       SOS_STALE_LIMIT: ${{ vars.SOS_STALE_LIMIT || '20' }}
+      INGESTDB_RETENTION_DAYS: ${{ vars.INGESTDB_RETENTION_DAYS || '' }}
+      SOS_RECOVERY_ENABLED: ${{ vars.SOS_RECOVERY_ENABLED || 'true' }}
+      SOS_RECOVERY_WINDOW_HOURS: ${{ vars.SOS_RECOVERY_WINDOW_HOURS || '72' }}
+      SOS_RECOVERY_SCAN_LIMIT: ${{ vars.SOS_RECOVERY_SCAN_LIMIT || '48' }}
+      SOS_RECOVERY_SITE_LIMIT: ${{ vars.SOS_RECOVERY_SITE_LIMIT || '4' }}
+      SOS_RECOVERY_RETRY_MINUTES: ${{ vars.SOS_RECOVERY_RETRY_MINUTES || '180' }}
+      SOS_RECOVERY_MAX_RUNTIME_SECONDS: ${{ vars.SOS_RECOVERY_MAX_RUNTIME_SECONDS || '60' }}
       SOS_MAX_RUNTIME_SECONDS: ${{ vars.SOS_MAX_RUNTIME_SECONDS || '600' }}
       SOS_INGESTDB_WRITE_TRANSPORT: ${{ vars.SOS_INGESTDB_WRITE_TRANSPORT || 'postgrest' }}
       UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL: ${{ vars.UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL || '' }}
@@ -72,6 +88,7 @@ jobs:
       DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
       SB_SECRET_KEY_SECRET_NAME: ${{ vars.SB_SECRET_KEY_SECRET_NAME || 'SB_SECRET_KEY' }}
       OBS_AQIDB_SECRET_KEY_SECRET_NAME: ${{ vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
+      UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME || vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
       UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME: ${{ vars.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME || 'UK_AQ_GCP_CLOUD_RUN_DATABASE_URL' }}
       SB_UK_AQ_CRON_SECRET_SECRET_NAME: ${{ vars.SB_UK_AQ_CRON_SECRET_SECRET_NAME || 'SB_UK_AQ_CRON_SECRET' }}
       DROPBOX_APP_KEY_SECRET_NAME: ${{ vars.DROPBOX_APP_KEY_SECRET_NAME || 'DROPBOX_APP_KEY' }}
@@ -85,8 +102,16 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       SCHEDULER_D1_JOB_KEY: uk_aq_sos
     steps:
+      - name: Validate normal ingestion retention
+        run: |
+          python3 - <<'PYCODE'
+          import os, re
+          value = os.environ.get("INGESTDB_RETENTION_DAYS", "")
+          if not re.fullmatch(r"[0-9]+", value) or int(value) < 2:
+              raise SystemExit("INGESTDB_RETENTION_DAYS must match Prune and be an integer >= 2")
+          PYCODE
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Validate required project config
         run: |
@@ -125,6 +150,13 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "${SOS_RECOVERY_ENABLED}" = "true" ]; then
+            if ! [[ "${INGESTDB_RETENTION_DAYS}" =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+              echo "Recovery requires INGESTDB_RETENTION_DAYS matching the existing retention policy (1..30)."
+              exit 1
+            fi
+            python3 -c 'import os; normal=int(os.environ["SOS_MAX_RUNTIME_SECONDS"]); recovery=int(os.environ["SOS_RECOVERY_MAX_RUNTIME_SECONDS"]); outer=int(os.environ["SERVICE_TIMEOUT_SECONDS"]); assert outer > normal + recovery + 30, "Cloud Run timeout must exceed normal + recovery budgets with cleanup headroom"'
+          fi
           observs_mode="$(printf '%s' "${OBSERVS_WRITE_MODE:-}" | tr '[:upper:]' '[:lower:]')"
           if [ "${observs_mode}" = "pubsub_only" ] && [ -z "${GCP_OBSERVS_PUBSUB_TOPIC:-}" ]; then
             echo "OBSERVS_WRITE_MODE=pubsub_only requires GCP_OBSERVS_PUBSUB_TOPIC."
@@ -158,19 +190,19 @@ jobs:
 
       - name: Authenticate to Google Cloud (WIF)
         if: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && env.GCP_SERVICE_ACCOUNT != '' }}
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
 
       - name: Authenticate to Google Cloud (Service Account Key fallback)
         if: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || env.GCP_SERVICE_ACCOUNT == '' }}
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           credentials_json: ${{ env.GCP_SA_KEY }}
 
       - name: Setup gcloud
-        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
 
       - name: Configure gcloud project
         run: |
@@ -248,6 +280,9 @@ jobs:
           }
 
           upsert_secret "${SB_SECRET_KEY_SECRET_NAME}" "${SB_SECRET_KEY}" 1
+          if [ "${UK_AQ_SERVICE_EGRESS_METRICS_ENABLED}" = "true" ]; then
+            upsert_secret "${UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME}" "${OBS_AQIDB_SECRET_KEY}" 1
+          fi
           upsert_secret "UK_AQ_EDGE_UPSTREAM_SECRET" "${UK_AQ_EDGE_UPSTREAM_SECRET}" 1
           upsert_secret "${SB_UK_AQ_CRON_SECRET_SECRET_NAME}" "${SB_UK_AQ_CRON_SECRET}" 0
           if [ "${SOS_INGESTDB_WRITE_TRANSPORT}" = "database" ]; then
@@ -313,6 +348,11 @@ jobs:
 
           env_updates=()
           add_env SUPABASE_URL
+          add_env UK_AQ_ENV_NAME
+          add_env UK_AQ_SERVICE_EGRESS_METRICS_ENABLED
+          add_env UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL
+          add_env UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA
+          add_env UK_AQ_SERVICE_EGRESS_METRICS_RPC
           add_env UK_AQ_CORE_SCHEMA
           add_env UK_AQ_RAW_SCHEMA
           add_env OBSERVS_WRITE_MODE
@@ -328,6 +368,13 @@ jobs:
           add_env SOS_DEFAULT_TIMESERIES_LIMIT
           add_env SOS_STATION_BATCH_LIMIT
           add_env SOS_STALE_LIMIT
+          add_env INGESTDB_RETENTION_DAYS
+          add_env SOS_RECOVERY_ENABLED
+          add_env SOS_RECOVERY_WINDOW_HOURS
+          add_env SOS_RECOVERY_SCAN_LIMIT
+          add_env SOS_RECOVERY_SITE_LIMIT
+          add_env SOS_RECOVERY_RETRY_MINUTES
+          add_env SOS_RECOVERY_MAX_RUNTIME_SECONDS
           add_env SOS_MAX_RUNTIME_SECONDS
           add_env SOS_INGESTDB_WRITE_TRANSPORT
           add_env UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL
@@ -344,6 +391,9 @@ jobs:
           secret_updates=()
           add_secret_binding "UK_AQ_EDGE_UPSTREAM_SECRET" "UK_AQ_EDGE_UPSTREAM_SECRET" 1
           add_secret_binding "SB_SECRET_KEY" "${SB_SECRET_KEY_SECRET_NAME}" 1
+          if [ "${UK_AQ_SERVICE_EGRESS_METRICS_ENABLED}" = "true" ]; then
+            add_secret_binding "UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY" "${UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME}" 1
+          fi
           if [ "${SOS_INGESTDB_WRITE_TRANSPORT}" = "database" ]; then
             add_secret_binding "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL" "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME}" 1
           else

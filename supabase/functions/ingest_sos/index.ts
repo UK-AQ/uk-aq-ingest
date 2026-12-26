@@ -1,6 +1,19 @@
+import { loadRetention, eligibleObservation, boundedStart, assertEligibleRows } from "../_shared/retention.mjs";
+import { parseDatapoints } from "./sos_datapoints.ts";
+import { eligibleIngestTimestamp, ingestRetentionDays, ingestRetentionStart } from "../_shared/ingest_retention.ts";
 // trigger deploy 2026-02-09 12:36
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import "../_shared/fetch_egress_patch.ts";
+import {
+  configureServiceEgressMetrics,
+  flushServiceEgressMetrics,
+  recordServiceEgressPostgrestResponse,
+  serviceEgressBypassHeaders,
+  serviceEgressMetricsEnabled,
+  utf8ByteLength,
+} from "../_shared/service_egress_metrics.ts";
+
+configureServiceEgressMetrics("ingest.sos");
 import { cacheControlHeaders } from "../_shared/cache.ts";
 import {
   type ObservsObservationRow,
@@ -98,6 +111,7 @@ const DEFAULT_CONNECTOR_CODE = "sos";
 const SOS_PRIMARY_ACQUISITION_METHOD = "sos";
 const SOS_HTML_FALLBACK_ACQUISITION_METHOD = "ukair_html";
 const DEFAULT_WINDOW_HOURS = 6;
+const INGEST_RETENTION_DAYS = ingestRetentionDays(Deno.env.get("INGESTDB_RETENTION_DAYS"));
 const DEFAULT_MAX_RUNTIME_SECONDS = 600;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_FETCH_TIMEOUT_MS = 4_000;
@@ -197,6 +211,7 @@ function postgrestHeaders(prefer?: string, schema = UK_AQ_CORE_SCHEMA): Record<s
     apikey: SUPABASE_PRIVILEGED_KEY,
     "Content-Type": "application/json",
     "x-ukaq-egress-caller": "ingest_sos",
+    ...serviceEgressBypassHeaders(),
   };
   if (prefer) {
     headers.Prefer = prefer;
@@ -250,15 +265,46 @@ async function postgrestRequest<T>(
       url.searchParams.set(key, String(value));
     }
   }
+  const startedAt = Date.now();
   const resp = await postgrestFetch(url.toString(), {
     method,
     headers: postgrestHeaders(prefer, schema),
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let payload: unknown = null;
+  let responseText = "";
   if (resp.status !== 204) {
     const contentType = resp.headers.get("content-type") ?? "";
-    payload = contentType.includes("application/json") ? await resp.json() : await resp.text();
+    responseText = await resp.text();
+    if (serviceEgressMetricsEnabled()) recordServiceEgressPostgrestResponse({
+      durationMs: Date.now() - startedAt,
+      httpStatus: resp.status,
+      method,
+      routePath: table,
+      sourceUrl: SUPABASE_URL,
+      responseBytes: utf8ByteLength(responseText),
+      measurementMethod: "body_utf8",
+      queryName: table === "sos_timeseries_checkpoints" && method === "GET"
+        ? "load_timeseries_checkpoints"
+        : table === "sos_station_checkpoints" && method === "GET"
+        ? "load_station_checkpoints"
+        : table === "timeseries" && method === "GET"
+        ? "load_timeseries_refs"
+        : undefined,
+    });
+    payload = contentType.includes("application/json")
+      ? JSON.parse(responseText)
+      : responseText;
+  } else {
+    if (serviceEgressMetricsEnabled()) recordServiceEgressPostgrestResponse({
+      durationMs: Date.now() - startedAt,
+      httpStatus: resp.status,
+      method,
+      routePath: table,
+      sourceUrl: SUPABASE_URL,
+      responseBytes: 0,
+      measurementMethod: "body_bytes",
+    });
   }
   if (!resp.ok) {
     const message = (payload as { message?: string; error_description?: string; error?: string })?.message
@@ -400,6 +446,10 @@ serve(async (req) => {
   if (authResponse) {
     return authResponse;
   }
+  try { await loadRetention("sos"); } catch (error) {
+    console.error("Retention ownership lookup failed:", error);
+    return new Response("Internal server error.", { status: 500 });
+  }
   const log = createLogBuffer();
   const dropboxConfig = loadDropboxConfig();
   const errorLogger = ERROR_LOGGER;
@@ -531,7 +581,7 @@ serve(async (req) => {
           if (!force && observsRowsPending.length < observsBufferFlushRows) {
             return;
           }
-          const rows = observsRowsPending.splice(0, observsRowsPending.length);
+          const rows = observsRowsPending.splice(0, observsRowsPending.length).filter((row) => eligibleObservation(row.observed_at));
           try {
             const stats = await writeObservsWithOutbox(
               publicRpcRequest,
@@ -574,11 +624,15 @@ serve(async (req) => {
         };
 
         let shouldPoll = true;
-        const pollWindow = requestedWindowHours ?? connector.poll_window_hours ?? DEFAULT_WINDOW_HOURS;
+        const configuredWindow = requestedWindowHours ?? connector.poll_window_hours ?? DEFAULT_WINDOW_HOURS;
+        if (!Number.isFinite(configuredWindow) || configuredWindow <= 0) {
+          throw new Error("SOS poll window must be positive and finite");
+        }
+        const pollWindow = Math.min(configuredWindow, 24);
         const effectiveLimit = requestedLimit ?? connector.poll_timeseries_batch_size ?? undefined;
         const baseUrl = (connector.service_url || SOS_BASE_URL).replace(/\/$/, "");
         const now = new Date();
-        const windowStart = new Date(now.getTime() - pollWindow * 60 * 60 * 1000);
+        const windowStart = boundedStart(new Date(now.getTime() - pollWindow * 60 * 60 * 1000));
         const connectorForRun = connector;
         let htmlFallbackProbeFailure: SosFetchFailure | null = null;
 
@@ -613,6 +667,8 @@ serve(async (req) => {
           status = connectorHttpStatus;
           responsePayload = {
             status: "upstream_unavailable",
+            acquisition_method: "none",
+            primary_sos_available: false,
             run_message: upstreamStatus === 502
               ? "HTTP 502 Gateway Failure"
               : "Upstream unavailable",
@@ -811,6 +867,7 @@ serve(async (req) => {
             }>,
             acquisitionMethod: string,
           ) => {
+            points = points.filter((point) => eligibleObservation(point.observed_at));
             if (!points.length) return;
             const connectorIdForObs = connector?.id ??
               requestedConnectorId ?? null;
@@ -836,13 +893,16 @@ serve(async (req) => {
                 total: points.length,
               });
             }
-            const observationRows = Array.from(deduped.values()).map((point) => ({
+            const observationRows = Array.from(deduped.values()).filter((point) =>
+              eligibleIngestTimestamp(point.observed_at, new Date(), INGEST_RETENTION_DAYS) !== null
+            ).map((point) => ({
               connector_id: connectorIdForObs,
               timeseries_id: timeseriesId,
               observed_at: point.observed_at,
               value: point.value,
               status: point.status,
             }));
+            if (!observationRows.length) return;
             const writeStats = await writeIngestDbObservations({
               rows: observationRows,
               chunkSize: observationRows.length,
@@ -859,6 +919,7 @@ serve(async (req) => {
                   buildCompactObservationRpcArgsV2(chunk, acquisitionMethod),
                 ),
               writeChunk: async (chunk: Record<string, unknown>[]) => {
+                assertEligibleRows(chunk);
                 const args = buildCompactObservationRpcArgsV2(
                   chunk,
                   acquisitionMethod,
@@ -965,11 +1026,11 @@ serve(async (req) => {
                   const data = await fetchJson(
                     baseUrl,
                     `/timeseries/${encodeURIComponent(sourceId)}/getData`,
-                    { timespan, format: "tvp" },
+                    { timespan: `${boundedStart(windowStart).toISOString()}/${now.toISOString()}`, format: "tvp" },
                     rawRecorder,
                     { deadlineMs: runtimeDeadline, initialRequestStart: requestStart },
                   );
-                  const points = parseDatapoints(data?.values, row.id);
+                  const points = parseDatapoints(data?.values, row.id).filter((point) => eligibleObservation(point.observed_at));
                   await writeObservationPoints(
                     row.id,
                     points,
@@ -1236,11 +1297,12 @@ serve(async (req) => {
                         );
                         continue;
                       }
-                      const observationPoints = htmlSeries.points.map((point) => ({
+                      const observationPoints = htmlSeries.points.filter((point) => eligibleObservation(point.observed_at)).map((point) => ({
                         observed_at: point.observed_at,
                         value: point.value,
                         status: null,
                       }));
+                      if (!observationPoints.length) continue;
                       try {
                         await writeObservationPoints(
                           work.timeseries.id,
@@ -1255,7 +1317,7 @@ serve(async (req) => {
                             .observed_at,
                         );
                         const latestPoints = Number.isFinite(existingLastValueAt) &&
-                            newestPointAt <= existingLastValueAt
+                            newestPointAt < existingLastValueAt
                           ? []
                           : observationPoints;
                         await upsertLastValue(
@@ -1503,8 +1565,8 @@ serve(async (req) => {
 
             const hardGateway502Failure = gateway502Failures > 0 && polled === 0;
             const partial = runtimeBudgetExceeded || htmlFallbackIncomplete ||
-              selectedWorkIncomplete;
-            status = hardGateway502Failure ? 502 : errors.length ? 207 : 200;
+              selectedWorkIncomplete || Boolean(htmlFallbackProbeFailure);
+            status = hardGateway502Failure ? 502 : partial || errors.length ? 207 : 200;
             responsePayload = {
               status: hardGateway502Failure ? "gateway_failure" : "ok",
               run_message: hardGateway502Failure
@@ -1514,6 +1576,8 @@ serve(async (req) => {
                   ? "UK-AIR HTML fallback partially recovered SOS probe failure"
                   : "UK-AIR HTML fallback recovered SOS probe failure"
                 : null,
+              acquisition_method: htmlFallbackProbeFailure ? "ukair_html" : "sos",
+              primary_sos_available: !htmlFallbackProbeFailure,
               connector_id: connector.id,
               stations_attempted: attemptedStationIds.size,
               stations_polled: successfullyPolledStationIds.size,
@@ -1535,7 +1599,7 @@ serve(async (req) => {
               partial,
               stopped_reason: runtimeBudgetExceeded
                 ? "runtime_budget_exceeded"
-                : null,
+                : htmlFallbackProbeFailure ? "primary_sos_unavailable" : null,
               ...(htmlFallbackProbeFailure
                 ? {
                   upstream_status: htmlFallbackProbeFailure.upstreamStatus,
@@ -1616,6 +1680,7 @@ serve(async (req) => {
 
   responsePayload.stations_attempted = attemptedStationIds.size;
   responsePayload.stations_polled = successfullyPolledStationIds.size;
+  await flushServiceEgressMetrics();
   return json(responsePayload, status);
 });
 
@@ -2622,16 +2687,13 @@ async function fetchJson(
         throw new SosFetchFailure({
           kind: "network",
           message: boundMessage(err),
+          retryable: true,
         });
       }
-      const contentType = resp.headers.get("content-type") || "";
-      const payload = contentType.includes("application/json")
-        ? await resp.json()
-        : await resp.text();
-      if (recorder) {
-        recorder.recordResponse(path, params, resp.status, payload);
-      }
       if (!resp.ok) {
+        // Classify the HTTP response before attempting to decode an error body.
+        // A malformed/slow error body must not erase a real upstream HTTP status.
+        try { await resp.body?.cancel(); } catch { /* retain HTTP failure */ }
         throw new SosFetchFailure({
           kind: "http",
           message: `HTTP ${resp.status} ${resp.statusText}`,
@@ -2639,6 +2701,19 @@ async function fetchJson(
           retryable: RETRYABLE_FETCH_STATUSES.has(resp.status),
         });
       }
+      let payload: unknown;
+      try {
+        const contentType = resp.headers.get("content-type") || "";
+        payload = contentType.includes("application/json")
+          ? await resp.json()
+          : await resp.text();
+      } catch (error) {
+        throw new SosFetchFailure({
+          kind: controller.signal.aborted ? timeoutKind : "unknown",
+          message: `SOS response body failed (HTTP ${resp.status} headers received): ${boundMessage(error)}`,
+        });
+      }
+      if (recorder) recorder.recordResponse(path, params, resp.status, payload);
       return payload;
     } catch (err) {
       const failure = asSosFetchFailure(err);
@@ -2682,7 +2757,10 @@ async function probeSosUpstream(
   | { ok: false; failure: SosFetchFailure }
 > {
   try {
-    await fetchJson(baseUrl, "/services", {}, recorder, { attempts: 2, deadlineMs: runtimeDeadline });
+    await fetchJson(baseUrl, "/services", {}, recorder, {
+      attempts: 1,
+      deadlineMs: runtimeDeadline,
+    });
     return { ok: true, status: 200 };
   } catch (err) {
     return {
@@ -2713,136 +2791,6 @@ async function loadUkAirHtmlBridgeRows(
   return Array.isArray(data) ? data : [];
 }
 
-let emptySeriesLogs = 0;
-
-function parseDatapoints(
-  values: unknown,
-  seriesId?: number,
-): Array<{ observed_at: string; value: number | null; status: string | null }> {
-  let rows = values;
-  if (!Array.isArray(rows) && rows && typeof rows === "object") {
-    const nested = (rows as Record<string, unknown>).values
-      ?? (rows as Record<string, unknown>).data;
-    if (Array.isArray(nested)) {
-      rows = nested;
-    }
-  }
-  if (!Array.isArray(rows)) {
-    logEmptySeries(seriesId, rows, "values not array");
-    return [];
-  }
-  if (rows.length === 0) {
-    logEmptySeries(seriesId, { row_count: 0 }, "no rows");
-    return [];
-  }
-  const points: Array<{ observed_at: string; value: number | null; status: string | null }> = [];
-  for (const row of rows) {
-    if (Array.isArray(row)) {
-      if (row.length < 2) {
-        continue;
-      }
-      const observedAt = parseTimestamp(row[0]);
-      if (!observedAt) {
-        continue;
-      }
-      const value = toNumber(row[1]);
-      const status = row.length > 2 && row[2] != null ? String(row[2]) : null;
-      points.push({
-        observed_at: observedAt.toISOString(),
-        value,
-        status,
-      });
-      continue;
-    }
-    if (row && typeof row === "object") {
-      const record = row as Record<string, unknown>;
-      const observedAt = parseTimestamp(
-        record.timestamp ?? record.time ?? record.phenomenonTime ?? record.dateTime ?? record.datetime,
-      );
-      if (!observedAt) {
-        continue;
-      }
-      const value = toNumber(record.value ?? record.result ?? record.v);
-      const status = record.status != null ? String(record.status)
-        : record.quality != null ? String(record.quality)
-        : record.qc != null ? String(record.qc)
-        : null;
-      points.push({
-        observed_at: observedAt.toISOString(),
-        value,
-        status,
-      });
-    }
-  }
-  if (!points.length) {
-    logEmptySeries(seriesId, rows[0], "no parsed datapoints");
-  }
-  return points;
-}
-
-function toNumber(value: unknown): number | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (typeof value === "object" && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    const nested = record.value ?? record.result ?? record.v;
-    if (nested === null || nested === undefined) {
-      return null;
-    }
-    return toNumber(nested);
-  }
-  const num = Number(value);
-  if (!Number.isFinite(num)) {
-    return null;
-  }
-  return num;
-}
-
-function parseTimestamp(value: unknown): Date | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (typeof value === "object" && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    const nested = record.timestamp ?? record.time ?? record.dateTime ?? record.datetime;
-    return parseTimestamp(nested);
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const timestamp = value < 1e12 ? value * 1000 : value;
-    const observedAt = new Date(timestamp);
-    return Number.isNaN(observedAt.getTime()) ? null : observedAt;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) {
-      return null;
-    }
-    const numeric = Number(trimmed);
-    if (Number.isFinite(numeric)) {
-      const timestamp = numeric < 1e12 ? numeric * 1000 : numeric;
-      const observedAt = new Date(timestamp);
-      return Number.isNaN(observedAt.getTime()) ? null : observedAt;
-    }
-    const observedAt = new Date(trimmed);
-    return Number.isNaN(observedAt.getTime()) ? null : observedAt;
-  }
-  return null;
-}
-
-function logEmptySeries(seriesId: number | undefined, sample: unknown, reason: string): void {
-  if (emptySeriesLogs >= 3) {
-    return;
-  }
-  emptySeriesLogs += 1;
-  const log = reason === "no rows" ? console.info : console.warn;
-  log("No datapoints parsed", {
-    series_id: seriesId ?? null,
-    reason,
-    sample,
-  });
-}
-
 async function upsertLastValue(
   seriesId: number,
   _data: Record<string, unknown>,
@@ -2861,13 +2809,13 @@ async function upsertLastValue(
   // the dashboard (showed PM2.5 as fresh when no observation existed) and
   // the Cloud Run station scheduler (selector and checkpoint logic both read
   // `last_value_at`). We now write only when a real `lastPoint` exists.
+  points = points.filter((point) => eligibleObservation(point.observed_at));
   const lastPoint = points.length ? points[points.length - 1] : null;
-  if (!lastPoint || !lastPoint.observed_at) {
+  if (!lastPoint || !lastPoint.observed_at || lastPoint.value == null) {
     return;
   }
 
-  const { error } = lastPoint.value !== null && lastPoint.value !== undefined
-    ? SOS_INGESTDB_WRITE_TRANSPORT === "database"
+  const { error } = SOS_INGESTDB_WRITE_TRANSPORT === "database"
       ? await (async () => {
         try {
           const data = await updateSosLatestValuesViaDatabase({
@@ -2894,14 +2842,7 @@ async function upsertLastValue(
         },
         undefined,
         "uk_aq_public",
-      )
-    : await postgrestRequest(
-      "PATCH",
-      "timeseries",
-      { id: `eq.${seriesId}` },
-      { last_value_at: lastPoint.observed_at },
-      "return=minimal",
-    );
+      );
   if (error) {
     console.warn(`timeseries update failed for ${seriesId}: ${error.message}`);
     await errorLogger.logError({
