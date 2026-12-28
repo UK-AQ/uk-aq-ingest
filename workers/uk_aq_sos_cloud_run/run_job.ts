@@ -32,6 +32,7 @@ import {
   isRecognizedSosDependencyFailure,
   type SosCloudRunChildResult,
 } from "./result_contract.ts";
+import { boundMessage } from "../../supabase/functions/ingest_sos/failure.ts";
 import { UK_AIR_HTML_BRIDGE_POLLUTANT_CODES } from "../../supabase/functions/ingest_sos/uk_aq_html_parser.ts";
 import {
   normalizeSosSelectedWorkRpcResponse,
@@ -91,7 +92,9 @@ const PORT = parsePositiveInt(
 const REQUEST_PAYLOAD_RAW = (Deno.env.get("SOS_REQUEST_PAYLOAD") ||
   "{}").trim();
 const REQUEST_PAYLOAD_OVERRIDES = parseRequestPayload(REQUEST_PAYLOAD_RAW);
-const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim();
+// The private child requires authentication even without a deployed Edge secret.
+const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim() ||
+  crypto.randomUUID() + crypto.randomUUID();
 const SOS_INGEST_SCRIPT_PATH =
   (Deno.env.get("SOS_INGEST_SCRIPT_PATH") ||
     "/app/runtime/ingest_sos/index.ts").trim();
@@ -960,7 +963,25 @@ function deriveRunSummary(ingestResponse: IngestResponse): {
     }
   }
 
-  return { runStatus, runMessage, payload };
+  return {
+    runStatus,
+    runMessage: withOutstandingRecovery(runMessage, payload),
+    payload,
+  };
+}
+
+/** Keeps known outstanding recovery hours visible without affecting the run. */
+function withOutstandingRecovery(
+  runMessage: string,
+  payload: Record<string, unknown> | null,
+): string {
+  const hours = toIntegerOrNull(payload?.recovery_unresolved_known) ?? 0;
+  if (hours <= 0) return runMessage;
+  const suffix = `; recent recovery ${payload?.recovery_status}, ${hours} ${
+    hours === 1 ? "hour" : "hours"
+  } outstanding`;
+  // Shorten the ordinary message, never the recovery detail.
+  return boundMessage(runMessage, 500 - suffix.length) + suffix;
 }
 
 async function resolveConnectorId(
@@ -1302,10 +1323,8 @@ async function runIngestOnce(
 ): Promise<IngestResponse> {
   const headers: HeadersInit = {
     "content-type": "application/json",
+    "x-cron-secret": CRON_SECRET,
   };
-  if (CRON_SECRET) {
-    headers["x-cron-secret"] = CRON_SECRET;
-  }
   const response = await fetch(`http://127.0.0.1:${PORT}/`, {
     method: "POST",
     headers,
@@ -1499,13 +1518,14 @@ async function appendRecentRecovery(
   Object.assign(payload, recovery);
   payload.observations_upserted =
     (toIntegerOrNull(payload.observations_upserted) ?? 0) + committed;
+  // Outstanding or deferred recovery work is reported by the recovery fields and
+  // run message. Only a recovery fault may change the ordinary run result.
   if (
-    recovery.recovery_status !== "disabled" &&
-    recovery.recovery_status !== "batch_complete" &&
+    recovery.recovery_status === "failed" &&
     !isRecognizedSosDependencyFailure(response) && response.ok
   ) {
     payload.partial = true;
-    payload.stopped_reason ??= `recovery_${String(recovery.recovery_status)}`;
+    payload.stopped_reason ??= "recovery_failed";
     response.status = 207;
   }
   response.raw = JSON.stringify(payload);
@@ -1546,7 +1566,10 @@ async function recordSkippedRun(
   if (!RECOVERY_CONFIG.enabled) body.reason = runMessage;
   if (RECOVERY_CONFIG.enabled) {
     runStatus = body.partial === true ? "partial" : "succeeded";
-    runMessage = `${runMessage}; recent recovery ${body.recovery_status}`;
+    const outstandingMessage = withOutstandingRecovery(runMessage, body);
+    runMessage = outstandingMessage === runMessage
+      ? `${runMessage}; recent recovery ${body.recovery_status}`
+      : outstandingMessage;
     body.run_status = runStatus;
     body.run_message = runMessage;
     ingestResponse.status = body.partial === true ? 207 : 200;
@@ -1700,6 +1723,7 @@ async function main(): Promise<void> {
       ],
       env: {
         ...Deno.env.toObject(),
+        SB_UK_AQ_CRON_SECRET: CRON_SECRET,
         SOS_DROPBOX_UPLOAD_SOURCE: "cloud_run",
         SOS_MAX_RUNTIME_SECONDS: String(MAX_RUNTIME_SECONDS),
       },
@@ -1741,6 +1765,7 @@ async function main(): Promise<void> {
     );
     payload.stations_selected = payloadPlan.stationRows.length;
     payload.stations_polled = successfullyPolledStationIds.size;
+    payload.series_polled = successfullyPolledTimeseriesIds.size;
 
     const maxTimeseriesLastObservedAt = await fetchMaxTimeseriesLastValueAt(
       payloadPlan.timeseriesIds,
@@ -1816,7 +1841,9 @@ async function main(): Promise<void> {
       stations_selected: payloadPlan.stationRows.length,
       stations_attempted: toIntegerOrNull(payload.stations_attempted),
       stations_polled: successfullyPolledStationIds.size,
-      series_polled: toIntegerOrNull(payload?.series_polled),
+      series_polled: successfullyPolledTimeseriesIds.size,
+      checkpoint_write_failure_count:
+        toIntegerOrNull(payload?.checkpoint_write_failure_count) ?? 0,
       observations_upserted: toIntegerOrNull(payload?.observations_upserted),
       partial: payload?.partial === true,
       stopped_reason: toStringOrNull(payload?.stopped_reason),
