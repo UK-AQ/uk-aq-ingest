@@ -1064,6 +1064,72 @@ class SupabaseWriter:
         except (TypeError, ValueError):
             return None
 
+    def load_recent_polling_scope(self, timeseries_ids: Sequence[int]) -> Dict[int, str]:
+        """Resolve ordinary refresh work from the same IngestDB policy as SOS polling."""
+        try:
+            policy = self.public.rpc("uk_aq_rpc_observed_property_policy_v1", {}).execute().data
+        except Exception:
+            raise RuntimeError("SOS recent refresh could not read the observed-property policy") from None
+        if not isinstance(policy, list) or not policy:
+            raise RuntimeError("SOS recent refresh policy must be a non-empty snapshot")
+
+        snapshot = {}
+        codes = set()
+        for row in policy:
+            if not isinstance(row, dict):
+                raise RuntimeError("Malformed SOS recent refresh policy")
+            property_id = row.get("id")
+            code = row.get("code")
+            if (
+                type(property_id) is not int or not 0 < property_id <= 2**53 - 1
+                or property_id in snapshot or not isinstance(code, str) or not code.strip()
+                or code in codes or type(row.get("poll_enabled")) is not bool
+                or type(row.get("public_display_enabled")) is not bool
+            ):
+                raise RuntimeError("Malformed or duplicate SOS recent refresh policy")
+            snapshot[property_id] = row
+            codes.add(code)
+
+        requested = set(timeseries_ids)
+        if any(type(row_id) is not int or not 0 < row_id <= 2**31 - 1 for row_id in requested):
+            raise RuntimeError("Invalid internal timeseries ID in SOS recent refresh scope")
+        try:
+            selected = self.public.rpc("uk_aq_rpc_sos_policy_series_v1", {
+                "p_policy": policy,
+                "p_timeseries_ids": sorted(requested),
+                "p_phenomenon_ids": None,
+                "p_checkpoint_limit": None,
+            }).execute().data
+        except Exception as exc:
+            message = getattr(exc, "message", "")
+            if isinstance(message, str) and (
+                message == "SOS policy snapshot does not match the authoritative catalogue"
+                or re.fullmatch(r"Missing or conflicting canonical property for SOS timeseries [0-9]+", message)
+            ):
+                raise RuntimeError(message) from None
+            raise RuntimeError("SOS recent refresh policy selection failed") from None
+        rows = selected.get("rows") if isinstance(selected, dict) else None
+        if not isinstance(rows, list) or type(selected.get("count")) is not int or selected["count"] != len(rows):
+            raise RuntimeError("Incomplete SOS recent refresh policy selection")
+
+        eligible = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError("Malformed SOS recent refresh work")
+            row_id = row.get("id")
+            property_id = row.get("observed_property_id")
+            policy_row = snapshot.get(property_id) if type(property_id) is int else None
+            source_ref = row.get("timeseries_ref")
+            if (
+                type(row_id) is not int or row_id not in requested or row_id in eligible
+                or not policy_row or policy_row["poll_enabled"] is not True
+                or row.get("observed_property_code") != policy_row["code"]
+                or not isinstance(source_ref, str) or not source_ref
+            ):
+                raise RuntimeError("SOS recent refresh work has an invalid scope or canonical identity")
+            eligible[row_id] = source_ref
+        return eligible
+
     def get_connector_settings(
         self, connector_id: int, *, strict: bool = False
     ) -> Dict[str, Optional[object]]:
@@ -1166,7 +1232,7 @@ class SupabaseWriter:
         self,
         items: Iterable[Dict[str, Any]],
         connector_id: int,
-    ) -> Dict[str, int]:
+    ) -> Dict[str, Tuple[int, Optional[int]]]:
         payload_by_source_label: Dict[str, Dict[str, Any]] = {}
         for item in items:
             if not item or not isinstance(item, dict):
@@ -1193,10 +1259,22 @@ class SupabaseWriter:
                 row["notation"] = notation
         payload = list(payload_by_source_label.values())
         results = upsert_phenomena_via_rpc(self.public, payload)
-        return {
-            source_label: int(row["phenomenon_id"])
-            for source_label, row in results.items()
-        }
+        # Keep the canonical property returned by the same mapping RPC that
+        # writes the phenomenon. A null property is valid only when the RPC
+        # explicitly returns it without a mapping warning.
+        identities: Dict[str, Tuple[int, Optional[int]]] = {}
+        if set(results) != set(payload_by_source_label):
+            raise RuntimeError("Unexpected SOS phenomenon mapping result scope.")
+        for source_label, row in results.items():
+            if row.get("connector_id") != connector_id or "observed_property_id" not in row:
+                raise RuntimeError(f"Incomplete SOS phenomenon mapping for {source_label!r}.")
+            phenomenon_id = int(row["phenomenon_id"])
+            property_id = row["observed_property_id"]
+            property_id = int(property_id) if property_id is not None else None
+            if phenomenon_id <= 0 or (property_id is not None and property_id <= 0):
+                raise RuntimeError(f"Invalid SOS phenomenon identity for {source_label!r}.")
+            identities[source_label] = (phenomenon_id, property_id)
+        return identities
 
     def get_ref_id_map(
         self,
@@ -1302,7 +1380,7 @@ class SupabaseWriter:
         feature_id_map: Dict[str, int],
         procedure_id_map: Dict[str, int],
         offering_id_map: Dict[str, int],
-        phenomenon_id_map: Dict[str, int],
+        phenomenon_id_map: Dict[str, Tuple[int, Optional[int]]],
         station_label_map: Optional[Dict[str, List[int]]] = None,
         station_geometry_by_id: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> int:
@@ -1339,7 +1417,14 @@ class SupabaseWriter:
             phen_source_label = None
             if isinstance(ts.get("phenomenon"), dict):
                 phenomenon = ts["phenomenon"]
-                phen_source_label = phenomenon.get("source_label") or phenomenon.get("eionet_uri")
+                phen_source_label = (
+                    phenomenon.get("source_label") or phenomenon.get("eionet_uri")
+                    or phenomenon.get("id")
+                )
+            identity = phenomenon_id_map.get(str(phen_source_label)) if phen_source_label else None
+            if identity is None:
+                raise RuntimeError(f"Missing canonical SOS phenomenon for timeseries {ts.get('id')!r}.")
+            phenomenon_id, observed_property_id = identity
             first_value_at = _parse_timestamp(
                 ts.get("firstValueTimestamp")
                 if ts.get("firstValueTimestamp") is not None
@@ -1362,9 +1447,8 @@ class SupabaseWriter:
                 "offering_id": offering_id_map.get(str(offering_ref)) if offering_ref is not None else None,
                 "feature_id": feature_id_map.get(str(feature_ref)) if feature_ref is not None else None,
                 "procedure_id": procedure_id_map.get(str(procedure_ref)) if procedure_ref is not None else None,
-                "phenomenon_id": (
-                    phenomenon_id_map.get(str(phen_source_label)) if phen_source_label else None
-                ),
+                "phenomenon_id": phenomenon_id,
+                "observed_property_id": observed_property_id,
                 "category_id": category_id_map.get(str(category_ref)) if category_ref is not None else None,
                 "extras": ts.get("extras") or ts.get("parameters"),
                 "rendering_hints": ts.get("renderingHints"),
@@ -1380,10 +1464,50 @@ class SupabaseWriter:
             rows.append(row)
         rows = [row for row in rows if row.get("timeseries_ref")]
         if rows:
+            expected = {
+                row["timeseries_ref"]: (row["phenomenon_id"], row["observed_property_id"])
+                for row in rows
+            }
+            if len(expected) != len(rows):
+                raise RuntimeError("Duplicate SOS timeseries references in discovery.")
+            existing = self._read_timeseries_property_links(connector_id, service_ref, list(expected))
+            for ref, (old_phenomenon_id, old_property_id) in existing.items():
+                new_phenomenon_id, new_property_id = expected[ref]
+                if (
+                    (old_phenomenon_id is not None and old_phenomenon_id != new_phenomenon_id)
+                    or (old_property_id is not None and old_property_id != new_property_id)
+                ):
+                    raise RuntimeError(f"SOS timeseries property identity change refused for {ref!r}.")
             self.core.table("timeseries").upsert(
                 rows, on_conflict="connector_id,service_ref,timeseries_ref"
             ).execute()
+            confirmed = self._read_timeseries_property_links(connector_id, service_ref, list(expected))
+            if confirmed != expected:
+                raise RuntimeError("SOS timeseries property link readback did not match discovery.")
         return label_match_count
+
+    def _read_timeseries_property_links(
+        self, connector_id: int, service_ref: str, refs: Sequence[str]
+    ) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+        links: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+        for chunk in _chunked(list(refs), 500):
+            response = (
+                self.core.table("timeseries")
+                .select("timeseries_ref,phenomenon_id,observed_property_id")
+                .eq("connector_id", connector_id)
+                .eq("service_ref", str(service_ref))
+                .in_("timeseries_ref", chunk)
+                .execute()
+            )
+            results = response.data if hasattr(response, "data") else response.get("data")
+            if not isinstance(results, list):
+                raise RuntimeError("Invalid SOS timeseries property link response.")
+            for row in results:
+                ref = row["timeseries_ref"]
+                if ref not in chunk or ref in links:
+                    raise RuntimeError("Unexpected or duplicate SOS timeseries property link.")
+                links[ref] = (row["phenomenon_id"], row["observed_property_id"])
+        return links
 
     def _fetch_timeseries_lifecycle_rows(
         self,
@@ -2295,6 +2419,11 @@ class UkAirIngestor:
             return 0
         timespan = f"{window_start.isoformat()}/{window_end.isoformat()}"
         eligible = [ts for ts in series if ts.get("id") is not None and ts.get("_db_id") is not None]
+        allowed_refs = self.writer.load_recent_polling_scope([ts["_db_id"] for ts in eligible])
+        eligible = [ts for ts in eligible if ts["_db_id"] in allowed_refs]
+        if any(str(ts["id"]) != allowed_refs[ts["_db_id"]] for ts in eligible):
+            raise RuntimeError("SOS recent refresh source identity differs from IngestDB")
+        LOG.info("SOS recent refresh policy selected %s eligible timeseries.", len(eligible))
         total = len(eligible)
         _progress_start(f"Refresh recent ({hours}h)", total)
         for idx, ts in enumerate(eligible, start=1):

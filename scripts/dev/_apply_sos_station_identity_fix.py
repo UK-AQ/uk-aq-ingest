@@ -5,7 +5,7 @@ from pathlib import Path
 
 SOURCE = Path("scripts/sos/sos_ingest.py")
 TEST = Path("tests/test_sos_station_identity.py")
-EXPECTED_BLOB_SHA = "6a0df43cc74598382f7f96e3001fb7b7174f34f3"
+EXPECTED_BLOB_SHA = "5da68c1ecdd295113d032154bc83a947ed633cb8"
 
 
 def git_blob_sha(text: str) -> str:
