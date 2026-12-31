@@ -18,6 +18,21 @@ import {
 import { writeOpenAqIngestDbObservations } from "./ingestdb_observation_write.mjs";
 import { eligibleIngestTimestamp, ingestRetentionDays, ingestRetentionStart } from "../_shared/ingest_retention.ts";
 
+import {
+  loadOpenaqPolicyStations,
+  OPENAQ_LOCAL_RUN_POLICY,
+  OPENAQ_POLICY_RPC,
+  OPENAQ_SELECT_RPC,
+  type OpenaqPolicyScope,
+  type OpenaqStationRef,
+  openaqDiscoveryEnabled,
+  parseOpenaqPolicy,
+  parseOpenaqSelection,
+  parseOpenaqStationRefs,
+} from "./poll_policy.ts";
+
+const localRunPolicy = Deno.env.get(OPENAQ_LOCAL_RUN_POLICY);
+
 const INGEST_RETENTION_DAYS = ingestRetentionDays(Deno.env.get("INGESTDB_RETENTION_DAYS"));
 
 type PollRequest = {
@@ -147,13 +162,10 @@ type OpenAQTimeseriesCheckpoint = {
   next_due_at: string | null;
   last_observed_at: string | null;
   ingest_lag_samples: number[] | null;
+  last_polled_at: string | null;
 };
 
-type OpenAQTimeseriesCheckpointSnapshot = {
-  station_id: number;
-  timeseries_id: number;
-  last_observed_at: string | null;
-};
+type OpenAQTimeseriesCheckpointSnapshot = Omit<OpenAQTimeseriesCheckpoint, "ingest_lag_samples">;
 
 type OpenAQHourlyRecord = {
   datetime?: { utc?: string | null } | null;
@@ -300,22 +312,14 @@ const OPENAQ_SHARED_BUDGET_HOUR_LIMIT = Number(
 const OPENAQ_SHARED_BUDGET_TRANSPORT = (
   Deno.env.get("OPENAQ_SHARED_BUDGET_TRANSPORT") ?? "postgrest"
 ).trim().toLowerCase();
-const OPENAQ_TIMESERIES_READ_TRANSPORT =
-  Deno.env.get("OPENAQ_TIMESERIES_READ_TRANSPORT") ?? "postgrest";
-if (
-  OPENAQ_TIMESERIES_READ_TRANSPORT !== "postgrest" &&
-  OPENAQ_TIMESERIES_READ_TRANSPORT !== "database"
-) {
-  throw new Error("OPENAQ_TIMESERIES_READ_TRANSPORT must be postgrest or database");
-}
 const OPENAQ_LAG_STAT: LagStat = parseLagStat(
   Deno.env.get("OPENAQ_LAG_STAT"),
 );
 const OPENAQ_DEBUG_STATION_ID = Number(
   Deno.env.get("CLEANAIRSURB_ST_ID") ?? 189841,
 );
-const OPENAQ_INGEST_STATION_FETCH = ["1", "true", "yes"].includes(
-  String(Deno.env.get("OPENAQ_INGEST_STATION_FETCH") ?? "").toLowerCase(),
+const OPENAQ_INGEST_STATION_FETCH = openaqDiscoveryEnabled(
+  Deno.env.get("OPENAQ_INGEST_STATION_FETCH"),
 );
 const UK_AQ_DROPBOX_ROOT = normalizeDropboxPath(
   Deno.env.get("UK_AQ_DROPBOX_ROOT") ?? "",
@@ -462,8 +466,8 @@ function openaqHeaders(): Record<string, string> {
 }
 
 function requireCronSecret(req: Request): Response | null {
-  if (!SB_UK_AQ_CRON_SECRET) {
-    return null;
+  if (!SB_UK_AQ_CRON_SECRET.trim()) {
+    return new Response("Cron authentication is not configured", { status: 503 });
   }
   const header = req.headers.get("x-cron-secret");
   if (!header || header !== SB_UK_AQ_CRON_SECRET) {
@@ -591,43 +595,13 @@ async function rpcRequest<T>(
   }
 }
 
-async function loadOpenaqStationRefs(
-  batchLimit: number,
-  staleLimit: number,
-  tier1RetrySeconds: number,
-): Promise<Array<{ station_ref: string; station_id: number | null }>> {
-  let { data, error } = await rpcRequest<
-    Array<{ station_ref: string; station_id: number | null }>
-  >(
-    "uk_aq_rpc_openaq_select_station_refs",
-    {
-      batch_limit: batchLimit,
-      stale_limit: staleLimit,
-      tier1_retry_seconds: tier1RetrySeconds,
-    },
-  );
-  if (error) {
-    const fallback = await rpcRequest<
-      Array<{ station_ref: string; station_id: number | null }>
-    >(
-      "uk_aq_rpc_openaq_select_station_refs",
-      {
-        batch_limit: batchLimit,
-        stale_limit: staleLimit,
-      },
-    );
-    if (!fallback.error) {
-      data = fallback.data;
-      error = null;
-    }
-  }
-  if (error) {
-    throw new Error(`OpenAQ station selection failed: ${error.message}`);
-  }
-  return (data ?? []).map((row) => ({
-    station_ref: String(row.station_ref),
-    station_id: row.station_id === null ? null : Number(row.station_id),
-  }));
+async function openaqPolicyRpc(
+  name: string,
+  body: Record<string, unknown>,
+): Promise<unknown> {
+  const { data, error } = await rpcRequest<unknown>(name, body);
+  if (error) throw new Error(`OpenAQ ${name}: ${error.message.slice(0, 250)}`);
+  return data;
 }
 
 async function fetchOpenaqStationCheckpoints(
@@ -685,7 +659,6 @@ function postgrestNumericIn(values: number[]): string {
 }
 
 async function fetchOpenaqTimeseriesCheckpointRows<T>(
-  filterColumn: "station_id" | "timeseries_id",
   ids: number[],
   select: string,
 ): Promise<T[]> {
@@ -704,7 +677,8 @@ async function fetchOpenaqTimeseriesCheckpointRows<T>(
         "openaq_timeseries_checkpoints",
         {
           select,
-          [filterColumn]: postgrestNumericIn(chunk),
+          order: "station_id.asc,timeseries_id.asc",
+          timeseries_id: postgrestNumericIn(chunk),
           limit: String(pageSize),
           offset: String(offset),
         },
@@ -716,7 +690,10 @@ async function fetchOpenaqTimeseriesCheckpointRows<T>(
           `OpenAQ timeseries checkpoints fetch failed: ${error.message}`,
         );
       }
-      const batch = data ?? [];
+      if (!Array.isArray(data)) {
+        throw new Error("OpenAQ timeseries checkpoint response is invalid.");
+      }
+      const batch = data;
       rows.push(...batch);
       if (batch.length < pageSize) {
         break;
@@ -728,40 +705,32 @@ async function fetchOpenaqTimeseriesCheckpointRows<T>(
 }
 
 async function fetchOpenaqTimeseriesCheckpointSnapshots(
-  stationIds: number[],
+  stationIdsByTimeseriesId: Map<number, number>,
 ): Promise<OpenAQTimeseriesCheckpointMaps> {
-  if (!stationIds.length) {
+  if (!stationIdsByTimeseriesId.size) {
     return { byTimeseriesId: {}, byStationId: {} };
   }
   const rows = await fetchOpenaqTimeseriesCheckpointRows<
     OpenAQTimeseriesCheckpointSnapshot
   >(
-    "station_id",
-    stationIds,
-    "station_id,timeseries_id,last_observed_at",
+    [...stationIdsByTimeseriesId.keys()],
+    "station_id,timeseries_id,last_observed_at,next_due_at,last_polled_at",
   );
   const byTimeseriesId: Record<number, OpenAQTimeseriesCheckpointSnapshot> = {};
   const byStationId: Record<number, OpenAQTimeseriesCheckpointSnapshot[]> = {};
   for (const row of rows) {
     const timeseriesId = Number(row.timeseries_id);
     const stationId = Number(row.station_id);
-    if (Number.isFinite(timeseriesId)) {
-      byTimeseriesId[timeseriesId] = row;
-    }
-    if (Number.isFinite(stationId)) {
-      const existing = byStationId[stationId];
-      if (existing) {
-        existing.push(row);
-      } else {
-        byStationId[stationId] = [row];
-      }
-    }
+    if (stationIdsByTimeseriesId.get(timeseriesId) !== stationId) continue;
+    byTimeseriesId[timeseriesId] = row;
+    (byStationId[stationId] ??= []).push(row);
   }
   return { byTimeseriesId, byStationId };
 }
 
 async function fetchOpenaqTimeseriesCheckpointDetails(
   timeseriesIds: number[],
+  stationIdsByTimeseriesId: Map<number, number>,
 ): Promise<Record<number, OpenAQTimeseriesCheckpoint>> {
   if (!timeseriesIds.length) {
     return {};
@@ -769,55 +738,17 @@ async function fetchOpenaqTimeseriesCheckpointDetails(
   const rows = await fetchOpenaqTimeseriesCheckpointRows<
     OpenAQTimeseriesCheckpoint
   >(
-    "timeseries_id",
     timeseriesIds,
-    "station_id,timeseries_id,next_due_at,last_observed_at,ingest_lag_samples",
+    "station_id,timeseries_id,next_due_at,last_observed_at,ingest_lag_samples,last_polled_at",
   );
   const byTimeseriesId: Record<number, OpenAQTimeseriesCheckpoint> = {};
   for (const row of rows) {
     const timeseriesId = Number(row.timeseries_id);
-    if (Number.isFinite(timeseriesId)) {
+    if (stationIdsByTimeseriesId.get(timeseriesId) === Number(row.station_id)) {
       byTimeseriesId[timeseriesId] = row;
     }
   }
   return byTimeseriesId;
-}
-
-async function fetchOpenaqTimeseriesRefsByStationIds(
-  connectorId: string,
-  serviceRef: string,
-  stationIds: number[],
-): Promise<Record<number, string[]>> {
-  if (!stationIds.length) {
-    return {};
-  }
-  const mapping: Record<number, string[]> = {};
-  for (let idx = 0; idx < stationIds.length; idx += 200) {
-    const chunk = stationIds.slice(idx, idx + 200);
-    const { data, error } = await rpcRequest<
-      Array<{ station_id: number; timeseries_ref: string }>
-    >(
-      "uk_aq_rpc_timeseries_refs_by_station_ids",
-      {
-        connector_id: Number(connectorId),
-        service_ref: serviceRef,
-        station_ids: chunk,
-      },
-    );
-    if (error) {
-      throw new Error(`OpenAQ timeseries refs fetch failed: ${error.message}`);
-    }
-    for (const row of data ?? []) {
-      const stationId = Number(row.station_id);
-      const ref = String(row.timeseries_ref);
-      if (!mapping[stationId]) {
-        mapping[stationId] = [ref];
-      } else {
-        mapping[stationId].push(ref);
-      }
-    }
-  }
-  return mapping;
 }
 
 async function upsertOpenaqTimeseriesCheckpoints(
@@ -1465,8 +1396,33 @@ function rateLimitDelayMs(reset: number | null): number {
   return Math.max(0, resetMs - Date.now());
 }
 
+type OpenAQSourceRuntime = { deadline: number; exhausted: boolean };
+
+const OPENAQ_RUNTIME_STOP_REASON = "runtime_budget_exceeded";
+
+class OpenAQSourceDeadlineError extends Error {
+  constructor() {
+    super(OPENAQ_RUNTIME_STOP_REASON);
+  }
+}
+
+class OpenAQNetworkError extends Error {}
+class OpenAQLatestScopeError extends Error {}
+
+function openaqSourceRuntimeExpired(runtime: OpenAQSourceRuntime): boolean {
+  runtime.exhausted ||= Date.now() >= runtime.deadline;
+  return runtime.exhausted;
+}
+
+function requireOpenaqSourceRuntime(runtime: OpenAQSourceRuntime): void {
+  if (openaqSourceRuntimeExpired(runtime)) {
+    throw new OpenAQSourceDeadlineError();
+  }
+}
+
 async function maybeSleepForRateLimit(
   headers: Headers,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
   status?: number,
 ): Promise<void> {
@@ -1476,6 +1432,8 @@ async function maybeSleepForRateLimit(
   }
   if (info.remaining <= 1) {
     const delayMs = rateLimitDelayMs(info.reset);
+    const remainingMs = Math.max(0, runtime.deadline - Date.now());
+    const sleepMs = Math.min(delayMs, remainingMs);
     if (rawRecorder) {
       rawRecorder.recordEvent("rate_limit", {
         status: status ?? null,
@@ -1483,10 +1441,18 @@ async function maybeSleepForRateLimit(
         limit: info.limit,
         used: info.used,
         reset: info.reset,
-        sleep_ms: delayMs,
+        sleep_ms: sleepMs,
       });
     }
-    await sleep(delayMs);
+    await sleep(sleepMs);
+    runtime.exhausted ||= delayMs > remainingMs ||
+      Date.now() >= runtime.deadline;
+    if (delayMs > remainingMs && !rateLimitState.stop) {
+      // Preserve reset-based scheduling even if the configured stop threshold
+      // is lower than the threshold for waiting on the provider's reset.
+      rateLimitState.stop = true;
+      rateLimitState.stopReason = "remaining_low";
+    }
   }
 }
 
@@ -1688,13 +1654,94 @@ async function reserveSharedOpenaqBudget(
   return sharedBudgetState.granted === true;
 }
 
+function recordOpenaqRateLimit(resp: Response, bodyTimedOut = false) {
+  const info = parseRateLimitHeaders(resp.headers);
+  if (info.remaining !== null) {
+    rateLimitState.remaining = info.remaining;
+    if (rateLimitState.firstRemaining === null) {
+      rateLimitState.firstRemaining = info.remaining;
+    }
+    if (info.limit !== null) {
+      rateLimitState.limit = info.limit;
+    }
+    if (info.reset !== null) {
+      rateLimitState.reset = info.reset;
+      const resetMs = rateLimitResetToEpochMs(info.reset);
+      rateLimitState.resetAt = resetMs === null
+        ? null
+        : new Date(resetMs).toISOString();
+    }
+    if (
+      info.remaining <= OPENAQ_RATE_LIMIT_STOP_THRESHOLD ||
+      (bodyTimedOut && resp.ok && info.remaining <= 1 && info.reset !== null &&
+        !rateLimitState.stop)
+    ) {
+      rateLimitState.stop = true;
+      rateLimitState.stopReason = "remaining_low";
+    }
+  }
+  if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+    rateLimitState.stop = true;
+    rateLimitState.stopReason = resp.status === 429
+      ? "rate_limit_429"
+      : `auth_${resp.status}`;
+  }
+  return info;
+}
+
+async function fetchOpenaqResponse(
+  url: string,
+  runtime: OpenAQSourceRuntime,
+  isGapRequest: boolean,
+): Promise<{ resp: Response; payload: unknown }> {
+  const controller = new AbortController();
+  const headers = openaqHeaders();
+  const timer = setTimeout(() => {
+    runtime.exhausted = true;
+    controller.abort();
+  }, Math.max(0, runtime.deadline - Date.now()));
+  let resp: Response | undefined;
+  try {
+    requireOpenaqSourceRuntime(runtime);
+    requestBudgetState.total += 1;
+    if (isGapRequest) {
+      requestBudgetState.gapExecutedRequests += 1;
+    }
+    resp = await fetch(url, { headers, signal: controller.signal }).catch(
+      (err) => {
+        throw new OpenAQNetworkError(
+          `OpenAQ request failed (network): ${String(err)}`,
+        );
+      },
+    );
+    const contentType = resp.headers.get("content-type") ?? "";
+    const payload = contentType.includes("application/json")
+      ? await resp.json()
+      : await resp.text();
+    requireOpenaqSourceRuntime(runtime);
+    return { resp, payload };
+  } catch (err) {
+    if (openaqSourceRuntimeExpired(runtime)) {
+      controller.abort();
+      // A stalled body can still carry a genuine provider limit or auth status.
+      if (resp) recordOpenaqRateLimit(resp, true);
+      throw new OpenAQSourceDeadlineError();
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function openaqRequest(
   path: string,
-  params?: Record<string, string | number>,
+  params: Record<string, string | number>,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
+  isGapRequest = false,
 ): Promise<unknown> {
   const url = new URL(`${OPENAQ_BASE_URL}/${path.replace(/^\//, "")}`);
-  for (const [key, value] of Object.entries(params ?? {})) {
+  for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null) {
       url.searchParams.set(key, String(value));
     }
@@ -1703,6 +1750,7 @@ async function openaqRequest(
     ? Math.max(1, OPENAQ_RATE_LIMIT_RETRIES)
     : DEFAULT_RATE_LIMIT_RETRIES;
   for (let attempt = 1; attempt <= retries; attempt += 1) {
+    requireOpenaqSourceRuntime(runtime);
     if (requestBudgetState.total >= requestBudgetState.maxPerRun) {
       rateLimitState.stop = true;
       rateLimitState.stopReason = "max_requests_per_run";
@@ -1722,71 +1770,53 @@ async function openaqRequest(
       } else {
         rateLimitState.stopReason = sharedReason;
       }
+    }
+    requireOpenaqSourceRuntime(runtime);
+    if (!sharedBudgetGranted) {
       throw new Error(
         `OpenAQ shared budget blocked request (${rateLimitState.stopReason})`,
       );
     }
 
-    requestBudgetState.total += 1;
-
     let resp: Response;
+    let payload: unknown;
     try {
-      resp = await fetch(url.toString(), { headers: openaqHeaders() });
+      ({ resp, payload } = await fetchOpenaqResponse(
+        url.toString(),
+        runtime,
+        isGapRequest,
+      ));
     } catch (err) {
-      if (attempt < retries && !rateLimitState.stop) {
-        await sleep(Math.min(5000, attempt * 1000));
+      if (
+        err instanceof OpenAQNetworkError && attempt < retries &&
+        !rateLimitState.stop
+      ) {
+        const delayMs = Math.min(5000, attempt * 1000);
+        const remainingMs = runtime.deadline - Date.now();
+        await sleep(Math.min(delayMs, remainingMs));
+        runtime.exhausted ||= delayMs > remainingMs;
         continue;
       }
-      throw new Error(`OpenAQ request failed (network): ${String(err)}`);
+      throw err;
     }
 
-    const contentType = resp.headers.get("content-type") ?? "";
-    const payload = contentType.includes("application/json")
-      ? await resp.json()
-      : await resp.text();
-    const info = parseRateLimitHeaders(resp.headers);
-    if (info.remaining !== null && Number.isFinite(info.remaining)) {
-      rateLimitState.remaining = info.remaining;
-      if (rateLimitState.firstRemaining === null) {
-        rateLimitState.firstRemaining = info.remaining;
-      }
-      if (info.limit !== null && Number.isFinite(info.limit)) {
-        rateLimitState.limit = info.limit;
-      }
-      if (info.reset !== null && Number.isFinite(info.reset)) {
-        rateLimitState.reset = info.reset;
-        const resetMs = rateLimitResetToEpochMs(info.reset);
-        rateLimitState.resetAt = resetMs === null
-          ? null
-          : new Date(resetMs).toISOString();
-      }
-      if (info.remaining <= OPENAQ_RATE_LIMIT_STOP_THRESHOLD) {
-        rateLimitState.stop = true;
-        rateLimitState.stopReason = "remaining_low";
-      }
-    }
+    const info = recordOpenaqRateLimit(resp);
     if (rawRecorder) {
-      rawRecorder.recordResponse(path, params ?? {}, resp.status, payload);
+      rawRecorder.recordResponse(path, params, resp.status, payload);
     }
     if (resp.status === 401) {
-      rateLimitState.stop = true;
-      rateLimitState.stopReason = "auth_401";
       const message = typeof payload === "string"
         ? payload
         : JSON.stringify(payload);
       throw new Error(`OpenAQ request failed (401): ${message}`);
     }
     if (resp.status === 403) {
-      rateLimitState.stop = true;
-      rateLimitState.stopReason = "auth_403";
       const message = typeof payload === "string"
         ? payload
         : JSON.stringify(payload);
       throw new Error(`OpenAQ request failed (403): ${message}`);
     }
     if (resp.status === 429) {
-      rateLimitState.stop = true;
-      rateLimitState.stopReason = "rate_limit_429";
       if (rawRecorder) {
         rawRecorder.recordEvent("rate_limit", {
           status: resp.status,
@@ -1805,7 +1835,7 @@ async function openaqRequest(
         : JSON.stringify(payload);
       throw new Error(`OpenAQ request failed (${resp.status}): ${message}`);
     }
-    await maybeSleepForRateLimit(resp.headers, rawRecorder, resp.status);
+    await maybeSleepForRateLimit(resp.headers, runtime, rawRecorder, resp.status);
     return payload;
   }
   throw new Error("OpenAQ request failed: retries exhausted");
@@ -1813,6 +1843,7 @@ async function openaqRequest(
 
 async function listLocations(
   bbox: string,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
 ): Promise<OpenAQLocation[]> {
   const results: OpenAQLocation[] = [];
@@ -1824,6 +1855,7 @@ async function listLocations(
     const payload = await openaqRequest(
       "locations",
       { bbox, limit, page },
+      runtime,
       rawRecorder,
     );
     const payloadResults = (payload as { results?: unknown } | null)?.results;
@@ -1850,32 +1882,44 @@ async function listLocations(
 
 async function listLatestForLocation(
   locationId: string,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
 ): Promise<OpenAQLatestRecord[]> {
   const payload = await openaqRequest(
     `locations/${locationId}/latest`,
     { limit: 1000 },
+    runtime,
     rawRecorder,
   );
-  const payloadResults = (payload as { results?: unknown } | null)?.results;
-  return Array.isArray(payloadResults)
-    ? payloadResults as OpenAQLatestRecord[]
-    : [];
+  const response = payload as { results?: unknown; meta?: { found?: unknown } } | null;
+  const results = response?.results;
+  const found = response?.meta?.found;
+  const reportedCount = typeof found === "number" || typeof found === "string"
+    ? Number(found) : Number.NaN;
+  if (!Array.isArray(results) ||
+      (Number.isFinite(reportedCount) && reportedCount > results.length) ||
+      (results.length >= 1000 && reportedCount !== results.length)) {
+    throw new OpenAQLatestScopeError("OpenAQ latest response is incomplete.");
+  }
+  return results as OpenAQLatestRecord[];
 }
 
 async function listHourlyMeasurements(
   timeseriesRef: string,
   datetimeFrom: string | null,
   datetimeTo: string | null,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
-): Promise<{ records: OpenAQHourlyRecord[]; pages: number; limit: number }> {
+): Promise<{ records: OpenAQHourlyRecord[]; pages: number; limit: number; responded: boolean }> {
   const results: OpenAQHourlyRecord[] = [];
   const limit = Number.isFinite(OPENAQ_PAGE_LIMIT) && OPENAQ_PAGE_LIMIT > 0
     ? Math.min(OPENAQ_PAGE_LIMIT, 1000)
     : DEFAULT_PAGE_LIMIT;
   let page = 1;
   let pages = 0;
+  let responded = false;
   while (true) {
+    requireOpenaqSourceRuntime(runtime);
     if (rateLimitState.stop) {
       break;
     }
@@ -1889,10 +1933,13 @@ async function listHourlyMeasurements(
     const payload = await openaqRequest(
       `sensors/${timeseriesRef}/measurements/hourly`,
       params,
+      runtime,
       rawRecorder,
+      true,
     );
     pages += 1;
     const payloadResults = (payload as { results?: unknown } | null)?.results;
+    responded ||= Array.isArray(payloadResults);
     const pageResults = Array.isArray(payloadResults)
       ? payloadResults as OpenAQHourlyRecord[]
       : [];
@@ -1908,7 +1955,7 @@ async function listHourlyMeasurements(
       break;
     }
   }
-  return { records: results, pages, limit };
+  return { records: results, pages, limit, responded };
 }
 
 async function runPool<T>(
@@ -1921,18 +1968,21 @@ async function runPool<T>(
   const limit = Number.isFinite(concurrency) && concurrency > 0
     ? Math.floor(concurrency)
     : 1;
-  for (const item of items) {
-    if (shouldStop && shouldStop()) {
-      break;
+  try {
+    for (const item of items) {
+      if (shouldStop?.()) {
+        break;
+      }
+      const task = worker(item).finally(() => pool.delete(task));
+      pool.add(task);
+      if (pool.size >= limit) {
+        await Promise.race(pool);
+      }
     }
-    const task = worker(item);
-    pool.add(task);
-    task.finally(() => pool.delete(task));
-    if (pool.size >= limit) {
-      await Promise.race(pool);
-    }
+    await Promise.all(pool);
+  } finally {
+    await Promise.allSettled(pool);
   }
-  await Promise.all(pool);
 }
 
 function recordObservation(
@@ -2473,81 +2523,6 @@ async function updateTimeseriesLastValues(
   return data?.[0]?.timeseries_updated ?? 0;
 }
 
-async function fetchTimeseriesIds(
-  connectorId: string,
-  serviceRef: string,
-  timeseriesRefs: string[],
-): Promise<Record<string, number>> {
-  const mapping: Record<string, number> = {};
-  for (let idx = 0; idx < timeseriesRefs.length; idx += 200) {
-    const chunk = timeseriesRefs.slice(idx, idx + 200);
-    const { data } = await rpcRequest<
-      Array<{ id: number; timeseries_ref: string }>
-    >(
-      "uk_aq_rpc_timeseries_ids",
-      {
-        connector_id: Number(connectorId),
-        service_ref: serviceRef,
-        timeseries_refs: chunk,
-      },
-    );
-    for (const row of data ?? []) {
-      mapping[String(row.timeseries_ref)] = Number(row.id);
-    }
-  }
-  return mapping;
-}
-
-async function fetchTimeseriesStationIds(
-  timeseriesIds: number[],
-): Promise<Record<number, number>> {
-  const ids = timeseriesIds.filter((id) => Number.isFinite(id));
-  if (!ids.length) {
-    return {};
-  }
-  const readViaDatabase = OPENAQ_TIMESERIES_READ_TRANSPORT === "database"
-    ? (await import("./openaq_budget_database.ts"))
-      .readTimeseriesStationIdsViaDatabase
-    : null;
-  const mapping: Record<number, number> = {};
-  for (let idx = 0; idx < ids.length; idx += 200) {
-    const chunk = ids.slice(idx, idx + 200);
-    let rows: Array<{ id: number; station_id: number | null }>;
-    if (readViaDatabase) {
-      rows = await readViaDatabase(chunk);
-    } else {
-      const { data, error } = await postgrestRequest<typeof rows>(
-        "GET",
-        "timeseries",
-        {
-          select: "id,station_id",
-          id: postgrestIn(chunk.map((value) => String(value))),
-        },
-      );
-      if (error) {
-        throw new Error(
-          `Failed to load timeseries station ids: ${error.message}`,
-        );
-      }
-      rows = data ?? [];
-    }
-    for (const row of rows) {
-      if (row.station_id) {
-        mapping[Number(row.id)] = Number(row.station_id);
-      }
-    }
-  }
-  if (readViaDatabase) {
-    console.info(JSON.stringify({
-      event: "openaq_timeseries_station_read",
-      transport: "database",
-      timeseries_ids_requested: ids.length,
-      station_ids_mapped: Object.keys(mapping).length,
-    }));
-  }
-  return mapping;
-}
-
 async function upsertObservations(
   rows: Array<Record<string, unknown>>,
   runtimeBudget?: { shouldStop: () => boolean; remainingRuntimeMs: () => number },
@@ -2657,13 +2632,12 @@ function collectTimeseriesRefs(
     for (const timeseries of location?.sensors ?? []) {
       const timeseriesRef = timeseries?.id;
       const paramName = timeseries?.parameter?.name;
-      if (!timeseriesRef || !paramName) {
-        continue;
+      if (!Number.isSafeInteger(timeseriesRef) || Number(timeseriesRef) <= 0 ||
+          typeof paramName !== "string" || !paramName.trim() ||
+          timeseriesRefs.has(String(timeseriesRef))) {
+        throw new Error("OpenAQ discovery has an unresolved or duplicate sensor identity.");
       }
-      const name = String(paramName).trim();
-      if (!name) {
-        continue;
-      }
+      const name = paramName.trim();
       const parameter: ParameterMeta = {
         name,
         displayName: timeseries?.parameter?.displayName
@@ -2683,6 +2657,10 @@ serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204 });
   }
+  const authResponse = requireCronSecret(req);
+  if (authResponse) {
+    return authResponse;
+  }
   rateLimitState.remaining = null;
   rateLimitState.stop = false;
   rateLimitState.stopReason = null;
@@ -2690,39 +2668,37 @@ serve(async (req) => {
   rateLimitState.firstRemaining = null;
   rateLimitState.reset = null;
   rateLimitState.resetAt = null;
-  const authResponse = requireCronSecret(req);
-  if (authResponse) {
-    return authResponse;
-  }
   try { await loadRetention("openaq"); } catch (error) {
     console.error("Retention ownership lookup failed:", error);
     return new Response("Internal server error.", { status: 500 });
   }
-  if (!OPENAQ_API_KEY) {
-    return jsonResponse({ error: "OPENAQ_API_KEY is required." }, 500);
-  }
-
   let payload: PollRequest = {};
   if (req.method === "POST") {
     try {
-      payload = await req.json();
-    } catch (_err) {
-      payload = {};
+      const body = await req.text();
+      if (body.trim()) {
+        const parsed = JSON.parse(body);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Expected an object.");
+        }
+        payload = parsed;
+      }
+    } catch {
+      return jsonResponse({ error: "Invalid OpenAQ request body." }, 400);
     }
   }
 
   const connectorCode = payload.connector_code ?? OPENAQ_CONNECTOR_CODE;
-  const hasRequestedRefs = Array.isArray(payload.station_refs) &&
-    payload.station_refs.length > 0;
-  let stationRefs = Array.isArray(payload.station_refs)
-    ? payload.station_refs.map((ref) => String(ref))
-    : [];
-  let stationIdByRef: Record<string, number> = {};
-  let stationRefById: Record<number, string> = {};
-  let selectedStations: Array<
-    { station_ref: string; station_id: number | null }
-  > = [];
-  const stationsRequested = hasRequestedRefs ? stationRefs.length : 0;
+  let requestedRefs: string[] | undefined;
+  try {
+    if (payload.station_refs !== undefined) {
+      requestedRefs = parseOpenaqStationRefs(payload.station_refs);
+    }
+  } catch {
+    return jsonResponse({ error: "Invalid OpenAQ station_refs." }, 400);
+  }
+  let stationRefs = requestedRefs ?? [];
+  const stationsRequested = stationRefs.length;
   const windowHours = Number(payload.window_hours ?? DEFAULT_WINDOW_HOURS);
   const dryRun = payload.dry_run ?? false;
   const requestedBatchSize = Number(payload.batch_size);
@@ -2782,8 +2758,12 @@ serve(async (req) => {
     : DEFAULT_MAX_RUNTIME_SECONDS;
   const runtimeDeadline = runStartedAt + maxRuntimeSeconds * 1000;
   const runtimeDeadlineReached = () => Date.now() >= runtimeDeadline;
-  const shouldStop = () => runtimeDeadlineReached() || rateLimitState.stop;
-  let timeBudgetHit = false;
+  const sourceRuntime: OpenAQSourceRuntime = {
+    deadline: runtimeDeadline,
+    exhausted: false,
+  };
+  const shouldStop = () =>
+    openaqSourceRuntimeExpired(sourceRuntime) || rateLimitState.stop;
   const logLines: string[] = [];
   const runWarnings: RunWarningEntry[] = [];
   errorLogLines = [];
@@ -2795,118 +2775,6 @@ serve(async (req) => {
     const stamp = new Date().toISOString();
     const ctx = context ? ` ${JSON.stringify(context)}` : "";
     logLines.push(`[${stamp}] ${level} ${message}${ctx}`);
-  };
-  const logTimeseriesRefMapping = (
-    refs: string[],
-    mapping: Record<string, number>,
-    extra?: Record<string, unknown>,
-  ) => {
-    if (!refs.length) {
-      return;
-    }
-    const uniqueRefs = Array.from(new Set(refs));
-    const missingSample: string[] = [];
-    let missingCount = 0;
-    for (const ref of uniqueRefs) {
-      if (mapping[ref] === undefined) {
-        missingCount += 1;
-        if (missingSample.length < 10) {
-          missingSample.push(ref);
-        }
-      }
-    }
-    logLine("INFO", "OpenAQ timeseries ref mapping", {
-      timeseries_refs_total: uniqueRefs.length,
-      timeseries_ids_mapped: Object.keys(mapping).length,
-      timeseries_refs_missing: missingCount,
-      timeseries_refs_missing_sample: missingSample,
-      ...extra,
-    });
-  };
-  const summarizeMissingTimeseriesRefs = (
-    refs: string[],
-    mapping: Record<string, number>,
-    stationMapping?: Map<string, number>,
-    stationRefsById?: Record<number, string>,
-    observedStationMapping?: Map<string, number>,
-  ) => {
-    const uniqueRefs = Array.from(new Set(refs));
-    const missingSample: string[] = [];
-    const missingDetails: Array<
-      { timeseries_ref: string; station_id?: number; station_ref?: string }
-    > = [];
-    let missingCount = 0;
-    for (const ref of uniqueRefs) {
-      if (mapping[ref] === undefined) {
-        missingCount += 1;
-        if (missingSample.length < 10) {
-          missingSample.push(ref);
-        }
-        if (
-          (stationMapping || observedStationMapping) &&
-          missingDetails.length < 10
-        ) {
-          const stationId = stationMapping?.get(ref) ??
-            observedStationMapping?.get(ref);
-          missingDetails.push(
-            stationId
-              ? {
-                timeseries_ref: ref,
-                station_id: stationId,
-                station_ref: stationRefsById?.[stationId],
-              }
-              : { timeseries_ref: ref },
-          );
-        }
-      }
-    }
-    return {
-      missingCount,
-      missingSample,
-      missingDetails,
-      total: uniqueRefs.length,
-    };
-  };
-  const logTimeseriesStationMapping = (
-    refMapping: Record<string, number>,
-    stationMapping: Record<number, number>,
-    extra?: Record<string, unknown>,
-  ) => {
-    const entries = Object.entries(refMapping);
-    if (!entries.length) {
-      return;
-    }
-    const missingSample: Array<
-      { timeseries_ref: string; timeseries_id: number }
-    > = [];
-    let missingCount = 0;
-    for (const [ref, id] of entries) {
-      if (stationMapping[id] === undefined) {
-        missingCount += 1;
-        if (missingSample.length < 10) {
-          missingSample.push({ timeseries_ref: ref, timeseries_id: id });
-        }
-      }
-    }
-    logLine("INFO", "OpenAQ timeseries station mapping", {
-      timeseries_ids_total: entries.length,
-      station_ids_mapped: Object.keys(stationMapping).length,
-      station_ids_missing: missingCount,
-      station_ids_missing_sample: missingSample,
-      ...extra,
-    });
-  };
-  const populateStationIdByTimeseriesIdFromRefs = (
-    refMapping: Record<string, number>,
-    stationMapping: Map<string, number>,
-    target: Record<number, number>,
-  ) => {
-    for (const [timeseriesRef, timeseriesId] of Object.entries(refMapping)) {
-      const stationId = stationMapping.get(timeseriesRef);
-      if (stationId) {
-        target[Number(timeseriesId)] = stationId;
-      }
-    }
   };
   const dropboxConfig = loadDropboxConfig();
   const dropboxDiagnostics = buildDropboxDiagnostics();
@@ -2949,61 +2817,119 @@ serve(async (req) => {
     station_refs: stationRefs,
   });
 
-  if (!stationRefs.length) {
-    try {
-      selectedStations = await loadOpenaqStationRefs(
-        tieredLimit,
-        staleLimit,
-        tier1RetrySeconds,
-      );
-      stationRefs = selectedStations.map((row) => row.station_ref);
-      for (const row of selectedStations) {
-        if (row.station_id !== null && Number.isFinite(row.station_id)) {
-          stationIdByRef[row.station_ref] = row.station_id;
-        }
-      }
-    } catch (err) {
-      await logError({
-        severity: "error",
-        message: "OpenAQ station selection failed",
-        connector_id: connector.id,
-        context: { error: String(err) },
-      });
-      return jsonResponse({ error: "OpenAQ station selection failed." }, 502);
-    }
-    rawRecorder?.recordEvent("selection", {
-      tiered_limit: tieredLimit,
-      stale_limit: staleLimit,
-      tier1_retry_seconds: tier1RetrySeconds,
-      station_refs: stationRefs,
-    });
-    if (!stationRefs.length) {
-      logLine("INFO", "No OpenAQ station refs selected", {
-        tiered_limit: tieredLimit,
-        stale_limit: staleLimit,
-      });
-      return jsonResponse({ status: "no_station_refs_selected" }, 200);
-    }
-  }
-  const stationsSelected = stationRefs.length;
-
   const locationsFetched = OPENAQ_INGEST_STATION_FETCH;
+  const connectorId = String(connector.id);
+  let stationsUpdated = 0;
+  let timeseriesUpdated = 0;
+  const skip = (reason: string) => jsonResponse({
+    run_status: "skipped",
+    run_message: reason,
+    skipped_reason: reason,
+    connector_code: connectorCode,
+    stations_requested: stationsRequested,
+    stations_selected: 0,
+    stations_polled: 0,
+    stations_updated: stationsUpdated,
+    timeseries_updated: timeseriesUpdated,
+    observations_upserted: 0,
+    series_polled: 0,
+    last_observed_at: null,
+    requests_total: requestBudgetState.total,
+    rate_limit_reset: rateLimitState.reset,
+    rate_limit_reset_at: rateLimitState.resetAt,
+    rate_limit_stop: rateLimitState.stop,
+    rate_limit_stop_reason: rateLimitState.stopReason,
+    dry_run: dryRun,
+    ...(requestBudgetState.total > 0 ? sharedBudgetResponseFields() : {}),
+  });
+  let policyScope: OpenaqPolicyScope;
+  let stations: Awaited<ReturnType<typeof loadOpenaqPolicyStations>>;
+  let selectedStationRows: OpenaqStationRef[] | undefined;
+  try {
+    const internal = localRunPolicy === undefined ? null : JSON.parse(localRunPolicy);
+    const rawPolicy = internal === null
+      ? await openaqPolicyRpc(OPENAQ_POLICY_RPC, {})
+      : internal.policy;
+    if (internal !== null) {
+      selectedStationRows = parseOpenaqSelection(internal.selection, stationRefs.length).stations;
+      if (requestedRefs === undefined || selectedStationRows.length !== stationRefs.length) {
+        throw new Error("OpenAQ child requires the confirmed parent station scope.");
+      }
+    }
+    policyScope = {
+      p_connector_id: Number(connectorId),
+      p_service_ref: OPENAQ_SERVICE_REF,
+      p_policy: parseOpenaqPolicy(rawPolicy),
+    };
+    if (requestedRefs === undefined) {
+      const selection = parseOpenaqSelection(
+        await openaqPolicyRpc(OPENAQ_SELECT_RPC, {
+          ...policyScope,
+          p_batch_limit: tieredLimit,
+          p_stale_limit: staleLimit,
+          p_tier1_retry_seconds: tier1RetrySeconds,
+          p_allow_discovery: locationsFetched,
+        }),
+        tieredLimit + staleLimit,
+      );
+      selectedStationRows = selection.stations;
+      stationRefs = selectedStationRows.map((row) => row.station_ref);
+      if (!stationRefs.length) {
+        if (selection.hasEligibleWork === null) throw new Error("OpenAQ scheduling catalogue is incomplete.");
+        return skip(selection.hasEligibleWork === false ? "no_eligible_work" : "no_station_refs");
+      }
+    }
+    stations = await loadOpenaqPolicyStations(openaqPolicyRpc, policyScope, stationRefs);
+    if (selectedStationRows?.some((row, index) =>
+      row.station_id !== stations[index]?.station_id || row.station_ref !== stations[index]?.station_ref
+    )) {
+      throw new Error("OpenAQ station identity changed after selection.");
+    }
+    if (!locationsFetched && stations.some((station) => !station.sensors.length)) {
+      throw new Error("OpenAQ station has no confirmed sensor catalogue.");
+    }
+    stations = stations.filter((station) =>
+      station.sensors.some((sensor) => sensor.enabled) ||
+      (locationsFetched && !station.sensors.length)
+    );
+  } catch (error) {
+    await logError({
+      severity: "error",
+      message: "OpenAQ policy or sensor scope verification failed",
+      connector_id: connector.id,
+      context: { error: String(error).slice(0, 350) },
+    });
+    return jsonResponse({ error: "OpenAQ policy or sensor scope verification failed." }, 502);
+  }
+
+  if (!stations.length) return skip("no_eligible_work");
+  stationRefs = stations.map((station) => station.station_ref);
+  if (!OPENAQ_API_KEY) {
+    return jsonResponse({ error: "OPENAQ_API_KEY is required." }, 500);
+  }
+  rawRecorder?.recordEvent("selection", { station_refs: stationRefs });
+
   let locations: OpenAQLocation[] = [];
   if (locationsFetched) {
     try {
-      locations = await listLocations(bbox, rawRecorder);
+      locations = await listLocations(bbox, sourceRuntime, rawRecorder);
     } catch (err) {
-      if (isSharedBudgetLimitReason(rateLimitState.stopReason)) {
-        const warning = buildSharedBudgetWarning(
-          { phase: "location_fetch", error: String(err) },
-          connector.id,
-        );
-        runWarnings.push(warning);
-        logLine("WARN", "OpenAQ location fetch failed", warning);
+      const runtimeStopped = err instanceof OpenAQSourceDeadlineError;
+      if (
+        runtimeStopped || isSharedBudgetLimitReason(rateLimitState.stopReason)
+      ) {
+        const context = { phase: "location_fetch", error: String(err) };
+        if (runtimeStopped) {
+          logLine("WARN", "OpenAQ location fetch failed", context);
+        } else {
+          const warning = buildSharedBudgetWarning(context, connector.id);
+          runWarnings.push(warning);
+          logLine("WARN", "OpenAQ location fetch failed", warning);
+        }
         return jsonResponse({
           connector_code: connectorCode,
           stations_requested: stationsRequested,
-          stations_selected: stationRefs.length,
+          stations_selected: stations.length,
           stations_polled: 0,
           stations_updated: 0,
           timeseries_updated: 0,
@@ -3017,9 +2943,13 @@ serve(async (req) => {
           window_hours: windowHours,
           station_fetch_enabled: locationsFetched,
           partial: true,
-          stopped_reason: rateLimitState.stopReason,
-          rate_limit_stop: true,
+          stopped_reason: runtimeStopped
+            ? OPENAQ_RUNTIME_STOP_REASON
+            : rateLimitState.stopReason,
+          rate_limit_stop: rateLimitState.stop,
           rate_limit_stop_reason: rateLimitState.stopReason,
+          rate_limit_reset: rateLimitState.reset,
+          rate_limit_reset_at: rateLimitState.resetAt,
           requests_total: requestBudgetState.total,
           max_requests_per_run: requestBudgetState.maxPerRun,
           dry_run: dryRun,
@@ -3038,236 +2968,138 @@ serve(async (req) => {
     logLine("INFO", "Fetched OpenAQ locations", { count: locations.length });
   }
 
-  if (locationsFetched && stationRefs.length) {
-    locations = locations.filter((loc) => {
-      const locationId = resolveLocationId(loc);
-      return locationId ? stationRefs.includes(locationId) : false;
-    });
-  }
+  const discoveredByStation = new Map<string, Set<string>>();
+  const sensorInRunScope = (stationRef: string, sensorRef: string) =>
+    !locationsFetched || discoveredByStation.get(stationRef)?.has(sensorRef) === true;
+  if (locationsFetched) {
+    const requested = new Set(stationRefs);
+    locations = locations.filter((location) => requested.has(resolveLocationId(location) ?? ""));
+    try {
+      const locationsByRef = new Map(locations.map((location) => [resolveLocationId(location), location]));
+      if (locationsByRef.size !== locations.length ||
+          stationRefs.some((ref) => !locationsByRef.has(ref))) {
+        throw new Error("OpenAQ selected location discovery was incomplete or ambiguous.");
+      }
 
-  const connectorId = String(connector.id);
-  const overwriteStationName = connector.overwrite_station_name ?? false;
-  const stationsUpdated = locationsFetched && !dryRun
-    ? await upsertStations(
-      locations,
-      connectorId,
-      OPENAQ_SERVICE_REF,
-      overwriteStationName,
-    )
-    : locationsFetched && dryRun
-    ? locations.length
-    : 0;
-
-  const stationRefsForIds = locationsFetched
-    ? locations
-      .map((location) => resolveLocationId(location))
-      .filter((id): id is string => Boolean(id))
-    : stationRefs;
-  const missingRefsForIds = stationRefsForIds.filter(
-    (ref) => stationIdByRef[ref] === undefined,
-  );
-  if (missingRefsForIds.length) {
-    const fetchedIds = await fetchStationIds(
-      connectorId,
-      OPENAQ_SERVICE_REF,
-      missingRefsForIds,
-    );
-    stationIdByRef = { ...stationIdByRef, ...fetchedIds };
-  }
-  stationRefById = {};
-  for (const [stationRef, stationId] of Object.entries(stationIdByRef)) {
-    const idValue = Number(stationId);
-    if (Number.isFinite(idValue)) {
-      stationRefById[idValue] = stationRef;
+      const discovered = collectTimeseriesRefs(locations);
+      if (!dryRun) {
+        stationsUpdated = await upsertStations(
+          locations, connectorId, OPENAQ_SERVICE_REF, connector.overwrite_station_name ?? false,
+        );
+        const phenomenonIds = await upsertPhenomena(connectorId, collectParameters(locations));
+        const stationIdsByRef = new Map(stations.map((station) => [station.station_ref, station.station_id]));
+        const rows = Array.from(discovered, ([timeseriesRef, meta]) => {
+          const phenomenonId = phenomenonIds[meta.parameter.name];
+          if (!phenomenonId) throw new Error("Missing OpenAQ discovery phenomenon identity.");
+          return {
+            timeseries_ref: timeseriesRef,
+            label: `${meta.locationId} ${meta.parameter.displayName ?? meta.parameter.name}`,
+            uom: meta.parameter.units ?? null,
+            station_id: stationIdsByRef.get(meta.locationId),
+            connector_id: connectorId,
+            service_ref: OPENAQ_SERVICE_REF,
+            phenomenon_id: phenomenonId,
+          };
+        });
+        await upsertTimeseries(rows);
+        timeseriesUpdated = rows.length;
+        const resolved = await loadOpenaqPolicyStations(openaqPolicyRpc, policyScope, stationRefs);
+        if (resolved.some((station) => stationIdsByRef.get(station.station_ref) !== station.station_id)) {
+          throw new Error("OpenAQ station identity changed during discovery.");
+        }
+        stations = resolved;
+      } else {
+        stationsUpdated = locations.length;
+      }
+      // Discovery remains full reference handling. Only exact sensor bindings
+      // confirmed against the original policy can enter observation acquisition.
+      for (const ref of stationRefs) discoveredByStation.set(ref, new Set<string>());
+      for (const [ref, meta] of discovered) discoveredByStation.get(meta.locationId)?.add(ref);
+      for (const station of stations) {
+        const refs = discoveredByStation.get(station.station_ref);
+        const discoveredCount = station.sensors.filter((sensor) => refs?.has(sensor.timeseries_ref)).length;
+        if (!refs?.size || discoveredCount !== refs.size) {
+          throw new Error("OpenAQ discovery did not resolve every selected sensor against the run policy.");
+        }
+      }
+    } catch (error) {
+      await logError({
+        severity: "error",
+        message: "OpenAQ discovery sensor scope verification failed",
+        connector_id: connector.id,
+        context: { error: String(error).slice(0, 350) },
+      });
+      return jsonResponse({ error: "OpenAQ discovery sensor scope verification failed." }, 502);
     }
-  }
-  {
-    const missingStationRefs = stationRefsForIds.filter(
-      (ref) => stationIdByRef[ref] === undefined,
-    );
-    logLine("INFO", "OpenAQ station ref mapping", {
-      station_refs_total: stationRefsForIds.length,
-      station_ids_mapped: Object.keys(stationIdByRef).length,
-      station_refs_missing: missingStationRefs.length,
-      station_refs_missing_sample: missingStationRefs.slice(0, 10),
-      locations_fetched: locationsFetched,
-    });
+    stations = stations.filter((station) => station.sensors.some((sensor) =>
+      sensor.enabled && sensorInRunScope(station.station_ref, sensor.timeseries_ref)
+    ));
+    if (!stations.length) return skip("no_eligible_work");
   }
 
-  const stationIds = Object.values(stationIdByRef).map((id) => Number(id));
+  const stationsSelected = stations.length;
+  const stationIds = stations.map((station) => station.station_id);
+  const stationIdByRef: Record<string, number> = {};
+  const knownSensorsByStation = new Map<number, Set<string>>();
+  const mixedStationIds = new Set<number>();
+  const policyMixedStationIds = new Set<number>();
+  const timeseriesRefsByStationId = new Map<number, string[]>();
+  const stationIdByTimeseriesRef = new Map<string, number>();
+  const stationIdsByTimeseriesId = new Map<number, number>();
+  const timeseriesIdByRef: Record<string, number> = {};
+  for (const station of stations) {
+    const stationId = station.station_id;
+    stationIdByRef[station.station_ref] = stationId;
+    knownSensorsByStation.set(stationId, new Set(station.sensors.map((sensor) => sensor.timeseries_ref)));
+    const policyMixed = station.sensors.some((sensor) => sensor.active && !sensor.enabled);
+    if (policyMixed) policyMixedStationIds.add(stationId);
+    if (policyMixed || station.sensors.some((sensor) =>
+      sensor.active && !sensorInRunScope(station.station_ref, sensor.timeseries_ref)
+    )) mixedStationIds.add(stationId);
+    const eligibleRefs: string[] = [];
+    for (const sensor of station.sensors) {
+      if (!sensor.enabled || !sensorInRunScope(station.station_ref, sensor.timeseries_ref)) continue;
+      eligibleRefs.push(sensor.timeseries_ref);
+      stationIdByTimeseriesRef.set(sensor.timeseries_ref, stationId);
+      timeseriesIdByRef[sensor.timeseries_ref] = sensor.timeseries_id;
+      stationIdsByTimeseriesId.set(sensor.timeseries_id, stationId);
+    }
+    timeseriesRefsByStationId.set(stationId, eligibleRefs);
+  }
+
   let checkpointByStationId: Record<number, OpenAQStationCheckpoint> = {};
   try {
-    checkpointByStationId = await fetchOpenaqStationCheckpoints(stationIds);
+    checkpointByStationId = await fetchOpenaqStationCheckpoints(
+      stationIds.filter((id) => !mixedStationIds.has(id)),
+    );
     logLine("INFO", "OpenAQ station checkpoints fetched", {
       station_ids: stationIds.length,
       checkpoints: Object.keys(checkpointByStationId).length,
     });
-  } catch (err) {
+  } catch (error) {
     await logError({
       severity: "warn",
       message: "OpenAQ checkpoints fetch failed",
       connector_id: connector.id,
-      context: { error: String(err) },
+      context: { error: String(error) },
     });
-    checkpointByStationId = {};
   }
 
   const nowMs = Date.now();
   const debugStationId = OPENAQ_DEBUG_STATION_ID;
-  if (stationIds.includes(debugStationId)) {
-    logLine("INFO", "OpenAQ debug station present", {
-      station_id: debugStationId,
+  let timeseriesCheckpointById: Record<number, OpenAQTimeseriesCheckpointSnapshot> = {};
+  let timeseriesCheckpointsByStationId: Record<number, OpenAQTimeseriesCheckpointSnapshot[]> = {};
+  try {
+    const checkpoints = await fetchOpenaqTimeseriesCheckpointSnapshots(stationIdsByTimeseriesId);
+    timeseriesCheckpointById = checkpoints.byTimeseriesId;
+    timeseriesCheckpointsByStationId = checkpoints.byStationId;
+  } catch (error) {
+    await logError({
+      severity: "warn",
+      message: "OpenAQ timeseries checkpoints fetch failed",
+      connector_id: connector.id,
+      context: { error: String(error) },
     });
-  }
-
-  const parameters = locationsFetched ? collectParameters(locations) : {};
-  const timeseriesRefMap = locationsFetched
-    ? collectTimeseriesRefs(locations)
-    : new Map();
-  const phenomenonIds = locationsFetched
-    ? await upsertPhenomena(connectorId, parameters)
-    : {};
-
-  const timeseriesRefsByStationId = new Map<number, string[]>();
-  const stationIdByTimeseriesRef = new Map<string, number>();
-  if (locationsFetched) {
-    for (const [timeseriesRef, meta] of timeseriesRefMap.entries()) {
-      const stationId = Number(stationIdByRef[meta.locationId]);
-      if (!Number.isFinite(stationId)) {
-        continue;
-      }
-      stationIdByTimeseriesRef.set(timeseriesRef, stationId);
-      const existing = timeseriesRefsByStationId.get(stationId);
-      if (existing) {
-        existing.push(timeseriesRef);
-      } else {
-        timeseriesRefsByStationId.set(stationId, [timeseriesRef]);
-      }
-    }
-    logLine("INFO", "OpenAQ timeseries mapping", {
-      timeseries_total: timeseriesRefMap.size,
-      station_ids_mapped: stationIdByTimeseriesRef.size,
-      stations_with_timeseries: timeseriesRefsByStationId.size,
-    });
-  } else if (stationIds.length) {
-    try {
-      const refsByStation = await fetchOpenaqTimeseriesRefsByStationIds(
-        connectorId,
-        OPENAQ_SERVICE_REF,
-        stationIds,
-      );
-      const perStationCounts: Record<string, number> = {};
-      for (const [stationIdRaw, refs] of Object.entries(refsByStation)) {
-        const stationId = Number(stationIdRaw);
-        if (!Number.isFinite(stationId) || !refs.length) {
-          continue;
-        }
-        const normalizedRefs = refs.map((ref) => String(ref));
-        timeseriesRefsByStationId.set(stationId, normalizedRefs);
-        for (const ref of normalizedRefs) {
-          stationIdByTimeseriesRef.set(ref, stationId);
-        }
-        perStationCounts[stationIdRaw] = refs.length;
-      }
-      logLine("INFO", "OpenAQ timeseries refs loaded", {
-        station_ids: stationIds.length,
-        stations_with_timeseries: timeseriesRefsByStationId.size,
-        timeseries_per_station_sample: Object.entries(perStationCounts)
-          .slice(0, 10)
-          .map(([station_id, count]) => ({
-            station_id: Number(station_id),
-            count,
-          })),
-      });
-    } catch (err) {
-      await logError({
-        severity: "warn",
-        message: "OpenAQ timeseries refs fetch failed",
-        connector_id: connector.id,
-        context: { error: String(err) },
-      });
-    }
-  }
-
-  const timeseriesRows: Array<Record<string, unknown>> = [];
-  const timeseriesRefs: string[] = [];
-  let timeseriesIdByRef: Record<string, number> = {};
-  let stationIdByTimeseriesId: Record<number, number> = {};
-  if (locationsFetched) {
-    for (const [timeseriesRef, meta] of timeseriesRefMap.entries()) {
-      const stationId = stationIdByRef[meta.locationId];
-      if (!stationId) {
-        continue;
-      }
-      const phenomenonId = phenomenonIds[meta.parameter.name];
-      if (!phenomenonId) {
-        continue;
-      }
-      const label = `${meta.locationId} ${
-        meta.parameter.displayName ?? meta.parameter.name
-      }`;
-      timeseriesRows.push({
-        timeseries_ref: timeseriesRef,
-        label,
-        uom: meta.parameter.units ?? null,
-        station_id: stationId,
-        connector_id: connectorId,
-        service_ref: OPENAQ_SERVICE_REF,
-        phenomenon_id: phenomenonId,
-      });
-      timeseriesRefs.push(timeseriesRef);
-    }
-    if (!dryRun) {
-      await upsertTimeseries(timeseriesRows);
-    }
-    if (timeseriesRefs.length) {
-      timeseriesIdByRef = await fetchTimeseriesIds(
-        connectorId,
-        OPENAQ_SERVICE_REF,
-        timeseriesRefs,
-      );
-    }
-    populateStationIdByTimeseriesIdFromRefs(
-      timeseriesIdByRef,
-      stationIdByTimeseriesRef,
-      stationIdByTimeseriesId,
-    );
-    logTimeseriesRefMapping(timeseriesRefs, timeseriesIdByRef, {
-      locations_fetched: locationsFetched,
-      dry_run: dryRun,
-    });
-  }
-
-  let timeseriesCheckpointById: Record<
-    number,
-    OpenAQTimeseriesCheckpointSnapshot
-  > = {};
-  let timeseriesCheckpointsByStationId: Record<
-    number,
-    OpenAQTimeseriesCheckpointSnapshot[]
-  > = {};
-  if (stationIds.length) {
-    try {
-      const timeseriesCheckpointMaps =
-        await fetchOpenaqTimeseriesCheckpointSnapshots(
-          stationIds,
-        );
-      timeseriesCheckpointById = timeseriesCheckpointMaps.byTimeseriesId;
-      timeseriesCheckpointsByStationId = timeseriesCheckpointMaps.byStationId;
-      logLine("INFO", "OpenAQ timeseries checkpoints fetched", {
-        station_ids: stationIds.length,
-        checkpoints: Object.keys(timeseriesCheckpointById).length,
-      });
-    } catch (err) {
-      await logError({
-        severity: "warn",
-        message: "OpenAQ timeseries checkpoints fetch failed",
-        connector_id: connector.id,
-        context: { error: String(err) },
-      });
-      timeseriesCheckpointById = {};
-      timeseriesCheckpointsByStationId = {};
-    }
   }
 
   const gapStationIds = new Set<number>();
@@ -3335,18 +3167,16 @@ serve(async (req) => {
   const latestObservedByStationId = new Map<number, string>();
   const gapContigEndByTimeseriesRef = new Map<string, string>();
   const gapHasRecentGapByTimeseriesRef = new Map<string, boolean>();
-  const seenStationIds = new Set<number>();
+  const invalidLatestStationIds = new Set<number>();
+  const mixedSensorResponses = new Map<string, string>();
   const polledStationIds = new Set<number>();
+  const runtimeInterruptedStationIds = new Set<number>();
   const windowMs = Number.isFinite(windowHours) && windowHours > 0
     ? windowHours * 60 * 60 * 1000
     : null;
   const recentGapThresholdMs = nowMs - 24 * 60 * 60 * 1000;
 
-  const locationIds = locationsFetched
-    ? locations
-      .map((location) => resolveLocationId(location))
-      .filter((id): id is string => Boolean(id))
-    : stationRefs;
+  const locationIds = stations.map((station) => station.station_ref);
 
   const nonGapLocationCount = locationIds.reduce((count, locationId) => {
     const stationId = stationIdByRef[locationId];
@@ -3422,12 +3252,19 @@ serve(async (req) => {
   }
   const gapStationPlan = Array.from(gapStationIds).map((stationId) => {
     const stationCheckpoint = checkpointByStationId[stationId];
+    const estimatedRequests = timeseriesRefsByStationId.get(stationId)?.length ?? 0;
+    const eligibleCheckpoints = timeseriesCheckpointsByStationId[stationId] ?? [];
+    const earliestComplete = (key: "next_due_at" | "last_polled_at") => {
+      const values = eligibleCheckpoints.map((checkpoint) => checkpoint[key]);
+      if (values.length !== estimatedRequests || values.some((value) => !value)) return null;
+      return values.sort()[0] ?? null;
+    };
+    const mixed = mixedStationIds.has(stationId);
     return {
       stationId,
-      estimatedRequests:
-        (timeseriesRefsByStationId.get(stationId) ?? []).length,
-      dueAt: stationCheckpoint?.next_due_at ?? null,
-      lastPolledAt: stationCheckpoint?.last_polled_at ?? null,
+      estimatedRequests,
+      dueAt: mixed ? earliestComplete("next_due_at") : stationCheckpoint?.next_due_at ?? null,
+      lastPolledAt: mixed ? earliestComplete("last_polled_at") : stationCheckpoint?.last_polled_at ?? null,
     };
   }).sort((a, b) => {
     const aLastPolled = a.lastPolledAt
@@ -3484,14 +3321,10 @@ serve(async (req) => {
 
   await runPool(locationIds, OPENAQ_CONCURRENCY, async (locationId) => {
     if (shouldStop()) {
-      timeBudgetHit = runtimeDeadlineReached();
       return;
     }
     const stationIdValue = stationIdByRef[locationId];
     const stationId = stationIdValue ? Number(stationIdValue) : null;
-    if (stationId !== null && Number.isFinite(stationId)) {
-      seenStationIds.add(stationId);
-    }
     if (stationId === debugStationId) {
       logLine("INFO", "OpenAQ debug station selected", {
         station_id: stationId,
@@ -3526,6 +3359,10 @@ serve(async (req) => {
         const requestsRemaining = requestBudgetState.maxPerRun -
           requestBudgetState.total;
         if (requestsRemaining <= requestBudgetState.gapReserveMin) {
+          if (openaqSourceRuntimeExpired(sourceRuntime)) {
+            runtimeInterruptedStationIds.add(stationId);
+            return;
+          }
           requestBudgetState.gapSkippedBudgetRequests += 1;
           if (stationId === debugStationId) {
             logLine("INFO", "OpenAQ debug timeseries skipped (gap reserve)", {
@@ -3538,7 +3375,9 @@ serve(async (req) => {
           break;
         }
         if (shouldStop()) {
-          timeBudgetHit = runtimeDeadlineReached();
+          if (sourceRuntime.exhausted) {
+            runtimeInterruptedStationIds.add(stationId);
+          }
           return;
         }
         const timeseriesId = timeseriesIdByRef[timeseriesRef];
@@ -3582,15 +3421,18 @@ serve(async (req) => {
           });
         }
         let hourly: OpenAQHourlyRecord[] = [];
-        const requestsBeforeGapQuery = requestBudgetState.total;
         try {
           const hourlyResult = await listHourlyMeasurements(
             timeseriesRef,
             datetimeFrom,
             datetimeTo,
+            sourceRuntime,
             rawRecorder,
           );
           hourly = hourlyResult.records;
+          if (hourlyResult.responded && policyMixedStationIds.has(stationId)) {
+            mixedSensorResponses.set(timeseriesRef, new Date().toISOString());
+          }
           if (hourlyResult.pages > 1 || stationId === debugStationId) {
             logLine("INFO", "OpenAQ hourly paging info", {
               station_id: stationId,
@@ -3603,15 +3445,20 @@ serve(async (req) => {
             });
           }
         } catch (err) {
-          requestBudgetState.gapExecutedRequests += Math.max(
-            0,
-            requestBudgetState.total - requestsBeforeGapQuery,
-          );
           const warningContext = {
             station_id: stationId,
             timeseries_ref: timeseriesRef,
             error: String(err),
           };
+          if (err instanceof OpenAQSourceDeadlineError) {
+            runtimeInterruptedStationIds.add(stationId);
+            logLine(
+              "WARN",
+              "OpenAQ hourly measurements fetch failed",
+              warningContext,
+            );
+            return;
+          }
           if (shouldTreatAsSharedBudgetWarning(err)) {
             const warning = buildSharedBudgetWarning(
               warningContext,
@@ -3632,10 +3479,6 @@ serve(async (req) => {
           }
           continue;
         }
-        requestBudgetState.gapExecutedRequests += Math.max(
-          0,
-          requestBudgetState.total - requestsBeforeGapQuery,
-        );
         if (stationId === debugStationId) {
           logLine("INFO", "OpenAQ debug timeseries fetched", {
             station_id: stationId,
@@ -3760,14 +3603,25 @@ serve(async (req) => {
       if (stationId !== null && Number.isFinite(stationId)) {
         polledStationIds.add(stationId);
       }
-      latest = await listLatestForLocation(locationId, rawRecorder);
+      latest = await listLatestForLocation(locationId, sourceRuntime, rawRecorder);
     } catch (err) {
       const warningContext = {
         station_id: stationId,
         location_id: locationId,
         error: String(err),
       };
-      if (shouldTreatAsSharedBudgetWarning(err)) {
+      if (err instanceof OpenAQSourceDeadlineError) {
+        if (stationId !== null) runtimeInterruptedStationIds.add(stationId);
+        logLine("WARN", "OpenAQ latest fetch failed", warningContext);
+      } else if (err instanceof OpenAQLatestScopeError) {
+        if (stationId !== null) invalidLatestStationIds.add(stationId);
+        await logError({
+          severity: "error",
+          message: "OpenAQ latest response scope could not be verified",
+          connector_id: connector.id,
+          context: { station_id: stationId },
+        });
+      } else if (shouldTreatAsSharedBudgetWarning(err)) {
         const warning = buildSharedBudgetWarning(warningContext, connector.id);
         runWarnings.push(warning);
         logLine("WARN", "OpenAQ latest fetch failed", warning);
@@ -3781,10 +3635,35 @@ serve(async (req) => {
       }
       return;
     }
+    if (stationId === null) throw new Error("OpenAQ polling station identity is missing.");
+    const knownSensors = knownSensorsByStation.get(stationId);
+    if (latest.some((record) => {
+      const sensorRef = resolveTimeseriesRefFromLatest(record);
+      return !sensorRef || !knownSensors?.has(sensorRef) ||
+        (record?.locationsId != null && String(record.locationsId) !== locationId);
+    })) {
+      invalidLatestStationIds.add(stationId);
+      await logError({
+        severity: "error",
+        message: "OpenAQ latest response has an unresolved sensor or location identity",
+        connector_id: connector.id,
+        context: { station_id: stationId },
+      });
+      return;
+    }
+    if (policyMixedStationIds.has(stationId)) {
+      // A verified station-wide latest response covers its eligible sensors,
+      // including those with no row or no usable value in the response.
+      const responseAt = new Date().toISOString();
+      for (const ref of timeseriesRefsByStationId.get(stationId) ?? []) {
+        mixedSensorResponses.set(ref, responseAt);
+      }
+    }
     for (const record of latest) {
       const timeseriesRef = resolveTimeseriesRefFromLatest(record);
       const observedAt = record?.datetime?.utc;
-      if (!timeseriesRef || !observedAt) {
+      if (!timeseriesRef || stationIdByTimeseriesRef.get(timeseriesRef) !== stationId ||
+          !observedAt) {
         continue;
       }
       const value = finiteObservationValue(record?.value);
@@ -3806,78 +3685,7 @@ serve(async (req) => {
         stationIdByObservedTimeseriesRef,
       );
     }
-  }, () => {
-    if (shouldStop()) {
-      timeBudgetHit = runtimeDeadlineReached();
-      return true;
-    }
-    return false;
-  });
-
-  if (!locationsFetched) {
-    for (const timeseriesRef of observationsByTimeseries.keys()) {
-      timeseriesRefs.push(timeseriesRef);
-    }
-    if (!dryRun && timeseriesRefs.length) {
-      timeseriesIdByRef = await fetchTimeseriesIds(
-        connectorId,
-        OPENAQ_SERVICE_REF,
-        timeseriesRefs,
-      );
-    }
-    populateStationIdByTimeseriesIdFromRefs(
-      timeseriesIdByRef,
-      stationIdByTimeseriesRef,
-      stationIdByTimeseriesId,
-    );
-    logTimeseriesRefMapping(timeseriesRefs, timeseriesIdByRef, {
-      locations_fetched: locationsFetched,
-      dry_run: dryRun,
-    });
-    if (!dryRun && timeseriesRefs.length) {
-      const missingSummary = summarizeMissingTimeseriesRefs(
-        timeseriesRefs,
-        timeseriesIdByRef,
-        stationIdByTimeseriesRef,
-        stationRefById,
-        stationIdByObservedTimeseriesRef,
-      );
-      if (missingSummary.missingCount > 0) {
-        await logError({
-          severity: "error",
-          message: "OpenAQ timeseries refs missing from mapping",
-          connector_id: connector.id,
-          context: {
-            timeseries_refs_total: missingSummary.total,
-            timeseries_refs_missing: missingSummary.missingCount,
-            timeseries_refs_missing_sample: missingSummary.missingSample,
-            station_sample: missingSummary.missingDetails,
-            observations_timeseries: observationsByTimeseries.size,
-            stations_selected: stationsSelected,
-            locations_fetched: locationsFetched,
-          },
-        });
-      }
-    }
-  }
-  if (!locationsFetched && Object.keys(timeseriesIdByRef).length) {
-    try {
-      stationIdByTimeseriesId = await fetchTimeseriesStationIds(
-        Object.values(timeseriesIdByRef),
-      );
-      logTimeseriesStationMapping(timeseriesIdByRef, stationIdByTimeseriesId, {
-        locations_fetched: locationsFetched,
-      });
-    } catch (err) {
-      await logError({
-        severity: "warn",
-        message: "OpenAQ timeseries station lookup failed",
-        connector_id: connector.id,
-        context: { error: String(err) },
-      });
-      stationIdByTimeseriesId = {};
-    }
-  }
+  }, shouldStop);
 
   logLine("INFO", "OpenAQ polling summary", {
     stations_selected: stationsSelected,
@@ -3888,9 +3696,7 @@ serve(async (req) => {
     ).length,
     latest_timeseries: latestByTimeseries.size,
     observations_timeseries: observationsByTimeseries.size,
-    timeseries_refs: timeseriesRefs.length,
-    timeseries_ids: Object.keys(timeseriesIdByRef).length,
-    timeseries_station_ids: Object.keys(stationIdByTimeseriesId).length,
+    eligible_timeseries: Object.keys(timeseriesIdByRef).length,
     observations_skipped_invalid_value: skippedObservationValues.total,
     hourly_observations_skipped_invalid_value: skippedObservationValues.hourly,
     latest_observations_skipped_invalid_value: skippedObservationValues.latest,
@@ -3959,7 +3765,7 @@ serve(async (req) => {
     observsRowsPrepared = observsRows.length;
     observsRowsDedupedPrewrite = observationsRowsDedupedPrewrite;
 
-    await writeOpenAqIngestDbObservations({
+    const writerStopped = await writeOpenAqIngestDbObservations({
       write: () =>
         upsertObservations(
           observationRows,
@@ -3990,7 +3796,46 @@ serve(async (req) => {
             ingestDbObservationWriteStats.terminal_reason,
         });
       },
+    }).catch((err) => {
+      if (
+        sourceRuntime.exhausted && isIngestDbObservationWriteError(err) &&
+        err.terminalReason === "runtime_budget"
+      ) {
+        return true;
+      }
+      throw err;
     });
+    if (writerStopped) {
+      // Keep the writer's stop boundary and report any chunks it committed.
+      return jsonResponse({
+        connector_code: connectorCode,
+        stations_requested: stationsRequested,
+        stations_selected: stationsSelected,
+        stations_polled: polledStationIds.size,
+        stations_updated: stationsUpdated,
+        timeseries_updated: timeseriesUpdated,
+        observations_upserted: observationsUpserted,
+        ingestdb_observation_write: ingestDbObservationWriteStats,
+        observations_rows_input: observationsRowsInput,
+        observations_rows_prepared: observationsRowsPrepared,
+        observations_rows_deduped_prewrite: observationsRowsDedupedPrewrite,
+        series_polled: seriesPolled,
+        station_fetch_enabled: locationsFetched,
+        partial: true,
+        stopped_reason: OPENAQ_RUNTIME_STOP_REASON,
+        rate_limit_remaining: rateLimitState.remaining,
+        rate_limit_stop: rateLimitState.stop,
+        rate_limit_stop_reason: rateLimitState.stopReason,
+        rate_limit_reset: rateLimitState.reset,
+        rate_limit_reset_at: rateLimitState.resetAt,
+        requests_total: requestBudgetState.total,
+        max_requests_per_run: requestBudgetState.maxPerRun,
+        gap_requests_skipped_budget: requestBudgetState.gapSkippedBudgetRequests,
+        dry_run: dryRun,
+        warnings: runWarnings,
+        ...sharedBudgetResponseFields(),
+      });
+    }
     if (observsRows.length) {
       // The stores are deliberately independent: this ObsAQIDB operation is
       // not part of a cross-database transaction with IngestDB.
@@ -4123,6 +3968,12 @@ serve(async (req) => {
       return { minObserved, recentGapMinObserved };
     };
     for (const stationId of polledStationIds) {
+      // Keep interrupted stations due and preserve mixed station-wide history.
+      // Mixed scheduling uses only the eligible per-series checkpoints below.
+      if (runtimeInterruptedStationIds.has(stationId) || invalidLatestStationIds.has(stationId) ||
+          mixedStationIds.has(stationId)) {
+        continue;
+      }
       const checkpoint = checkpointByStationId[stationId];
       const _isNewCheckpoint = checkpoint === undefined;
       const previousLastObserved = checkpoint?.last_observed_at ?? null;
@@ -4281,27 +4132,24 @@ serve(async (req) => {
       });
     }
 
-    if (latestByTimeseries.size) {
-      const checkpointTimeseriesIds = Array.from(
-        new Set(
-          Array.from(latestByTimeseries.keys())
-            .map((timeseriesRef) => timeseriesIdByRef[timeseriesRef])
-            .filter((timeseriesId): timeseriesId is number =>
-              Number.isFinite(Number(timeseriesId))
-            )
-            .map((timeseriesId) => Number(timeseriesId)),
-        ),
-      );
+    const checkpointRefs = new Set([...latestByTimeseries.keys(), ...mixedSensorResponses.keys()]);
+    if (checkpointRefs.size) {
+      const checkpointTimeseriesIds = [...checkpointRefs]
+        .map((ref) => timeseriesIdByRef[ref])
+        .filter((id) => Number.isFinite(id));
       let timeseriesCheckpointDetailsById: Record<
         number,
         OpenAQTimeseriesCheckpoint
       > = {};
+      let checkpointDetailsConfirmed = false;
       if (checkpointTimeseriesIds.length) {
         try {
           timeseriesCheckpointDetailsById =
             await fetchOpenaqTimeseriesCheckpointDetails(
               checkpointTimeseriesIds,
+              stationIdsByTimeseriesId,
             );
+          checkpointDetailsConfirmed = true;
           logLine("INFO", "OpenAQ timeseries checkpoint details fetched", {
             requested_timeseries_ids: checkpointTimeseriesIds.length,
             checkpoints: Object.keys(timeseriesCheckpointDetailsById).length,
@@ -4328,10 +4176,12 @@ serve(async (req) => {
         >,
         new_checkpoints: 0,
         existing_checkpoints: 0,
+        attempts_without_observations: 0,
         new_observations: 0,
         next_due_updated: 0,
       };
-      for (const [timeseriesRef, latest] of latestByTimeseries.entries()) {
+      for (const timeseriesRef of checkpointRefs) {
+        const latest = latestByTimeseries.get(timeseriesRef);
         const timeseriesId = timeseriesIdByRef[timeseriesRef];
         if (!timeseriesId) {
           timeseriesCheckpointStats.skipped_missing_timeseries_id += 1;
@@ -4344,8 +4194,7 @@ serve(async (req) => {
           }
           continue;
         }
-        const stationId = stationIdByTimeseriesRef.get(timeseriesRef) ??
-          stationIdByTimeseriesId[timeseriesId];
+        const stationId = stationIdByTimeseriesRef.get(timeseriesRef);
         if (!stationId) {
           timeseriesCheckpointStats.skipped_missing_station_id += 1;
           if (timeseriesCheckpointStats.missing_station_id_sample.length < 10) {
@@ -4357,6 +4206,25 @@ serve(async (req) => {
           continue;
         }
         const checkpoint = timeseriesCheckpointDetailsById[timeseriesId];
+        if (!latest) {
+          const responseAt = mixedSensorResponses.get(timeseriesRef);
+          // The existing upsert replaces the full row. An unconfirmed read
+          // cannot safely preserve observation progress or learned lag.
+          if (!checkpointDetailsConfirmed || !responseAt) continue;
+          if (checkpoint?.last_polled_at &&
+              Date.parse(checkpoint.last_polled_at) >= Date.parse(responseAt)) continue;
+          timeseriesCheckpointRows.push({
+            station_id: stationId,
+            timeseries_id: timeseriesId,
+            next_due_at: checkpoint?.next_due_at ?? responseAt,
+            last_observed_at: checkpoint?.last_observed_at ?? null,
+            ingest_lag_samples: checkpoint?.ingest_lag_samples ?? [],
+            last_polled_at: responseAt,
+          });
+          timeseriesCheckpointStats.rows_prepared += 1;
+          timeseriesCheckpointStats.attempts_without_observations += 1;
+          continue;
+        }
         if (checkpoint) {
           timeseriesCheckpointStats.existing_checkpoints += 1;
         } else {
@@ -4447,11 +4315,11 @@ serve(async (req) => {
     });
   }
 
-  const stoppedReason = timeBudgetHit
-    ? "runtime_budget_exceeded"
+  const stoppedReason = sourceRuntime.exhausted
+    ? OPENAQ_RUNTIME_STOP_REASON
     : rateLimitState.stop
     ? (rateLimitState.stopReason ?? "rate_limit_guard")
-    : null;
+    : invalidLatestStationIds.size ? "latest_sensor_scope_unconfirmed" : null;
   const rateLimitUsedEstimate =
     rateLimitState.limit !== null && rateLimitState.remaining !== null
       ? Math.max(0, rateLimitState.limit - rateLimitState.remaining)
@@ -4471,7 +4339,7 @@ serve(async (req) => {
     min_gap_stations: minGapStations,
     min_non_gap_stations: minNonGapStations,
     stations_updated: stationsUpdated,
-    timeseries_updated: timeseriesRows.length,
+    timeseries_updated: timeseriesUpdated,
     timeseries_last_updated: timeseriesLastUpdated,
     observations_upserted: observationsUpserted,
     ingestdb_observation_write: ingestDbObservationWriteStats,
@@ -4494,7 +4362,7 @@ serve(async (req) => {
     rate_limit_reset_at: rateLimitState.resetAt,
     rate_limit_stop: rateLimitState.stop,
     rate_limit_stop_reason: rateLimitState.stopReason,
-    partial: timeBudgetHit,
+    partial: sourceRuntime.exhausted || invalidLatestStationIds.size > 0,
     stopped_reason: stoppedReason,
     requests_total: requestBudgetState.total,
     max_requests_per_run: requestBudgetState.maxPerRun,
@@ -4604,6 +4472,7 @@ serve(async (req) => {
     });
   }
 
+  const freshnessConfirmed = !dryRun && lastObservedAt !== null && observationsUpserted > 0;
   return jsonResponse({
     connector_code: connectorCode,
     stations_requested: stationsRequested,
@@ -4614,7 +4483,7 @@ serve(async (req) => {
     min_gap_stations: minGapStations,
     min_non_gap_stations: minNonGapStations,
     stations_updated: stationsUpdated,
-    timeseries_updated: timeseriesRows.length,
+    timeseries_updated: timeseriesUpdated,
     observations_upserted: observationsUpserted,
     ingestdb_observation_write: ingestDbObservationWriteStats,
     cross_database_transaction: false,
@@ -4631,9 +4500,10 @@ serve(async (req) => {
     observs_enqueued: observsEnqueued,
     series_polled: seriesPolled,
     window_hours: windowHours,
-    last_observed_at: lastObservedAt,
+    last_observed_at: freshnessConfirmed ? lastObservedAt : null,
+    eligible_freshness_confirmed: freshnessConfirmed,
     station_fetch_enabled: locationsFetched,
-    partial: timeBudgetHit,
+    partial: sourceRuntime.exhausted || invalidLatestStationIds.size > 0,
     stopped_reason: stoppedReason,
     rate_limit_remaining: rateLimitState.remaining,
     rate_limit_limit: rateLimitState.limit,
@@ -4658,4 +4528,4 @@ serve(async (req) => {
     warnings: runWarnings,
     ...sharedBudgetResponseFields(),
   });
-});
+}, localRunPolicy === undefined ? undefined : { hostname: "127.0.0.1" });
