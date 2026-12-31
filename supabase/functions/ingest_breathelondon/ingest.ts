@@ -36,6 +36,11 @@ import {
   upsertCommunitiesStationCheckpointsViaDatabase,
   validateCommunitiesDatabaseConfiguration,
 } from "./breathelondon_database.ts";
+import {
+  COMMUNITIES_POLICY_RPC,
+  parseCommunitiesPolicy,
+  splitCommunitiesSpecies,
+} from "./poll_policy.ts";
 import { eligibleIngestTimestamp, ingestRetentionDays, ingestRetentionStart } from "../_shared/ingest_retention.ts";
 import {
   withPerformanceDiagnostics, performanceNow, performancePhase,
@@ -295,14 +300,11 @@ function postgrestHeaders(prefer?: string, schema = UK_AQ_CORE_SCHEMA): Record<s
 }
 
 export function requireCronSecret(req: Request): Response | null {
-  if (!SB_UK_AQ_CRON_SECRET) {
-    return null;
+  if (!SB_UK_AQ_CRON_SECRET.trim()) {
+    return new Response("Cron authentication is not configured", { status: 503 });
   }
   const header = req.headers.get("x-cron-secret");
   if (!header || header !== SB_UK_AQ_CRON_SECRET) {
-    console.warn("cron_secret_mismatch", {
-      cron_auth_configured: Boolean(SB_UK_AQ_CRON_SECRET),
-    });
     return new Response("Unauthorized", { status: 401 });
   }
   return null;
@@ -1076,6 +1078,21 @@ async function repairMissingTimeseriesByStation(
     }
   }
   return byStation.size;
+}
+
+// One snapshot per run (or per Durable Object segment).
+async function loadPollPolicy(): Promise<ReadonlyMap<string, boolean>> {
+  const [policy, catalogue] = await Promise.all([
+    publicRpcRequest<unknown>(COMMUNITIES_POLICY_RPC, {}),
+    postgrestRequest<unknown>("GET", "observed_properties", { select: "id,code" }),
+  ]);
+  if (policy.error) {
+    throw new Error(`Observed-property policy read failed: ${policy.error.message}`);
+  }
+  if (catalogue.error) {
+    throw new Error(`Observed-property catalogue read failed: ${catalogue.error.message}`);
+  }
+  return parseCommunitiesPolicy(policy.data, catalogue.data);
 }
 
 async function upsertPhenomena(connectorId: string, speciesList: string[]): Promise<{ phenomenonIds: Record<string, number>; observedPropertyIds: Record<string, number> }> {
@@ -1948,17 +1965,16 @@ export async function handleCommunitiesRequest(
   req: Request,
   segment?: CommunitiesSegment,
 ): Promise<Response> {
-  console.log("ingest_blondon_communities request", {
-    method: req.method,
-    cron_auth_configured: Boolean(SB_UK_AQ_CRON_SECRET),
-  });
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
   }
+  // Only the private Durable Object supplies a segment as an in-process argument.
   const authResponse = segment ? null : requireCronSecret(req);
   if (authResponse) {
     return authResponse;
   }
+
+  console.log("ingest_blondon_communities request", { method: req.method });
 
   return await withPerformanceDiagnostics(async () => {
   setDatabaseTransactionMode(BLONDON_COMMUNITIES_DB_TRANSACTION_MODE);
@@ -2036,7 +2052,10 @@ export async function handleCommunitiesRequest(
       const connectorLabel = asString(request.connector_label) ?? BLONDON_COMMUNITIES_SERVICE_LABEL;
       const serviceRef = asString(request.service_ref) ?? BLONDON_COMMUNITIES_SERVICE_REF;
       const baseUrl = asString(request.base_url) ?? BLONDON_COMMUNITIES_BASE_URL;
-      const speciesList = parseSpeciesList(request.species ?? "IPM25,INO2");
+      const requestedSpecies = parseSpeciesList(request.species ?? "IPM25,INO2");
+      // Narrowed to the poll-enabled species once the policy has been read.
+      let speciesList = requestedSpecies;
+      let pausedSpecies: string[] = [];
       const stationRefs = parseStationRefs(request.station_refs ?? []);
       const stationRefLookup = new Set(
         stationRefs.map((ref) => ref.trim().toLowerCase()).filter(Boolean),
@@ -2083,7 +2102,7 @@ export async function handleCommunitiesRequest(
         active_only: activeOnly,
         station_refs: stationRefs.length || null,
         station_refs_preview: stationRefs.length ? summarizeStationRefs(stationRefs) : null,
-        species: speciesList,
+        species: requestedSpecies,
         window_hours: windowHours,
         initial_days: initialDays,
         start_date: startDateOverride ? startDateOverride.toISOString() : null,
@@ -2141,6 +2160,31 @@ export async function handleCommunitiesRequest(
             connector_code: connectorCode,
           });
         } else {
+          ({ eligible: speciesList, paused: pausedSpecies } = splitCommunitiesSpecies(
+            requestedSpecies,
+            SPECIES_CONFIG,
+            await loadPollPolicy(),
+          ));
+          if (pausedSpecies.length) {
+            log.info("Species paused by observed-property policy.", {
+              species: speciesList,
+              species_paused: pausedSpecies,
+            });
+          }
+        }
+        if (connector && !speciesList.length) {
+          // A deliberate pause: no station selection, provider request or write.
+          responsePayload = {
+            connector_id: connector.id,
+            run_status: "skipped",
+            run_message: "no_eligible_species",
+            species: speciesList,
+            species_paused: pausedSpecies,
+            source_windows_requested: 0,
+            observations_upserted: 0,
+            dry_run: dryRun,
+          };
+        } else if (connector) {
           if (rawRecorder) {
             rawRecorder.recordEvent("context", {
               connector_id: connector.id,
@@ -2632,6 +2676,7 @@ export async function handleCommunitiesRequest(
                 stations_processed: stationsProcessed,
                 last_observed_at: runLastObservedAt,
                 species: speciesList,
+                species_paused: pausedSpecies,
                 observations_upserted: observationsUpserted,
                 ingestdb_observation_write: ingestDbObservationWriteStats,
                 cross_database_transaction: false,
